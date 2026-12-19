@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::age::Age;
+use crate::listing::{ListingLine, parse_listing_line};
 use crate::metadata::SessionDetails;
 use crate::name::SessionName;
 use crate::sanitize::strip_controls;
@@ -24,8 +25,6 @@ pub const MAX_VISIBLE_SESSIONS: usize = 15;
 const MIN_DIRECTORY_WIDTH: usize = 8;
 /// An age that could not be parsed is kept as text of at most this many characters.
 const MAX_AGE_TEXT: usize = 16;
-const AGE_OPEN: &str = "[Created ";
-const AGE_CLOSE: &str = " ago]";
 
 /// What a row shows besides the session's name and state. Every field is optional: a row
 /// without details is the fallback "name and age", or the name alone.
@@ -108,20 +107,19 @@ pub fn parse_session_rows(listing: &str) -> Vec<SessionRow> {
     running
 }
 
-/// The age of each session of a listing, by name; only the first line of a name counts.
+/// The age of each session of a listing, by name; only the first line of a name counts, and a
+/// line whose name is not a valid session name counts for no session (see [`parse_sessions`]).
 fn listing_ages(listing: &str) -> HashMap<SessionName, RowDetails> {
     let mut ages = HashMap::new();
     for raw_line in listing.lines() {
         let clean = strip_ansi(raw_line);
-        let mut parts = clean.trim().splitn(2, char::is_whitespace);
-        let Some(Ok(name)) = parts.next().map(SessionName::new) else {
+        let Some(ListingLine { name, age_text, .. }) = parse_listing_line(&clean) else {
             continue;
         };
         if ages.contains_key(&name) {
             continue;
         }
-        let text = parts.next().and_then(age_text);
-        let details = match text.map(|text| (text, Age::parse_zellij(text))) {
+        let details = match age_text.map(|text| (text, Age::parse_zellij(text))) {
             Some((_, Some(age))) => RowDetails {
                 age: Some(age),
                 ..RowDetails::default()
@@ -136,13 +134,6 @@ fn listing_ages(listing: &str) -> HashMap<SessionName, RowDetails> {
         ages.insert(name, details);
     }
     ages
-}
-
-/// The text between `[Created ` and ` ago]` in the rest of a session line.
-fn age_text(rest: &str) -> Option<&str> {
-    let (_, after) = rest.split_once(AGE_OPEN)?;
-    let (text, _) = after.split_once(AGE_CLOSE)?;
-    Some(text.trim())
 }
 
 /// Add tab count and directory from Zellij's saved files to the rows they belong to.

@@ -5,6 +5,7 @@ pub mod age;
 pub mod config;
 pub mod kdl_fields;
 pub mod launch;
+mod listing;
 pub mod metadata;
 pub mod name;
 pub mod picker;

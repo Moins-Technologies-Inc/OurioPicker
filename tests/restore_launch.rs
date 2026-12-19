@@ -30,9 +30,13 @@ struct Fakes {
 }
 
 impl Fakes {
-    /// A fake `zellij` that records its arguments and whether the helper had finished when it
-    /// started, and a fake helper that records its arguments and standard streams, then stays
-    /// alive for a second.
+    /// A fake `zellij` that records its arguments and whether the helper had started and had
+    /// finished while it (the client) ran, and a fake helper that records its arguments and
+    /// standard streams, then stays alive for a second.
+    ///
+    /// When the file `wait-for-helper` exists, the fake `zellij` first waits, at most 3 s, for
+    /// the helper's `helper-started` file: a helper that was started before the client shows
+    /// up within milliseconds, one that is started after the client ended never does.
     fn new(helper_exit: i32) -> Self {
         let dir = TempDir::new().unwrap();
         let p = |file: &str| dir.path().join(file).display().to_string();
@@ -40,11 +44,19 @@ impl Fakes {
             dir.path(),
             "zellij",
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n\
-                 if [ -e '{}' ]; then echo finished; else echo running; fi > '{}'\nexit 0\n",
-                p("zellij-argv"),
-                p("helper-finished"),
-                p("helper-state-at-attach"),
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{argv}'\n\
+                 if [ -e '{wait}' ]; then\n  n=0\n\
+                 \x20 while [ ! -e '{started}' ] && [ \"$n\" -lt 60 ]; do\n\
+                 \x20   /usr/bin/sleep 0.05\n    n=$((n + 1))\n  done\nfi\n\
+                 if [ -e '{started}' ]; then echo started; else echo not-started; fi > '{seen}'\n\
+                 if [ -e '{finished}' ]; then echo finished; else echo running; fi > '{state}'\n\
+                 exit 0\n",
+                argv = p("zellij-argv"),
+                wait = p("wait-for-helper"),
+                started = p("helper-started"),
+                seen = p("helper-started-at-attach"),
+                finished = p("helper-finished"),
+                state = p("helper-state-at-attach"),
             ),
         );
         let helper = write_exec(
@@ -145,6 +157,7 @@ fn only_an_attach_to_an_exited_session_needs_the_helper() {
 #[test]
 fn the_helper_starts_before_the_client_with_null_streams_and_is_not_waited_for() {
     let fakes = Fakes::new(0);
+    std::fs::write(fakes.path("wait-for-helper"), "").unwrap();
     assert_eq!(
         fakes.run(&Choice::Attach(name("work")), Some(&fakes.helper)),
         0
@@ -153,6 +166,12 @@ fn the_helper_starts_before_the_client_with_null_streams_and_is_not_waited_for()
     assert!(
         !fakes.path("helper-finished").exists(),
         "the helper was waited for"
+    );
+    // The helper had started before the client ended, and was still running then.
+    assert_eq!(
+        lines_of(&fakes.path("helper-started-at-attach")),
+        ["started"],
+        "the helper was not started before the Zellij client ended"
     );
     assert_eq!(lines_of(&fakes.path("helper-state-at-attach")), ["running"]);
 

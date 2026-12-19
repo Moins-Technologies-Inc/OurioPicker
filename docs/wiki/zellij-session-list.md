@@ -35,8 +35,8 @@ Note: setting only `ZELLIJ_SOCKET_DIR` is not enough to isolate exited sessions 
 
 1. **Defensive ANSI stripping:** even though `--no-formatting` is passed, CSI (`ESC [ ...`) and OSC (`ESC ] ... BEL` / `ESC \`) sequences are stripped from stdout and stderr before parsing.
 2. **Empty-list handling:** empty stdout on exit `0`, or `"No active zellij sessions found."` on stdout or stderr (including exit `1` with empty stdout), returns `Ok(Vec::new())` rather than an error.
-3. **Trust boundary on names:** the first whitespace-separated token of each line is validated through `SessionName::new` (`1..=64` ASCII characters from `[A-Za-z0-9._-]`, not starting with `-` or `.`). Lines whose token fails validation are skipped safely; duplicate names keep the first occurrence.
-4. **State classification:** inspecting the remainder of the line after the name:
+3. **Trust boundary on names:** the name of a line is the whole text before the ` [Created ` that Zellij appends to it (the last one on the line, so a name that itself holds that text cannot shorten it), and it is validated through `SessionName::new` (`1..=64` ASCII characters from `[A-Za-z0-9._-]`, not starting with `-` or `.`). Nothing is trimmed from it. A line whose name fails validation is skipped; duplicate names keep the first occurrence. Zellij itself accepts more (measured with 0.46.1: a name with a space, such as `notes old`, is created and listed): such a session is not shown by the picker, and its line is never read as the session named by its first word (`notes`), which would show the wrong age and state for that row and offer it for deletion. A line without ` [Created ` (Zellij 0.46.1 always prints it) is read as a name alone, or a name followed by exactly ` (current)` or ` (EXITED - attach to resurrect)`. Both parsers (`parse_sessions`, `parse_session_rows`) use the same line reader, `src/listing.rs`.
+4. **State classification:** inspecting the remainder of the line after the ` [Created ` marker:
    - contains `(EXITED` -> `SessionState::Exited`
    - contains `(current)` -> `SessionState::Current`
    - otherwise -> `SessionState::Running`

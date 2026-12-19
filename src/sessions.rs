@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use thiserror::Error;
 
+use crate::listing::{ListingLine, parse_listing_line};
 use crate::name::SessionName;
 
 const NO_SESSIONS_MARKER: &str = "No active zellij sessions found.";
@@ -144,8 +145,12 @@ pub fn strip_ansi(input: &str) -> String {
 /// Parse the stdout of `zellij list-sessions --no-formatting`.
 ///
 /// Running and current sessions are returned before exited sessions, preserving
-/// Zellij's relative order within each group. Lines with invalid session names
-/// are discarded safely.
+/// Zellij's relative order within each group.
+///
+/// The name of a session is the whole text before the ` [Created ` that Zellij appends to it,
+/// never the first word of the line. Zellij accepts names that [`SessionName`] refuses (a name
+/// with a space, for example): the line of such a session is skipped, so it is not listed and
+/// can never be taken for another session. Of two lines with one name the first counts.
 ///
 /// # Examples
 ///
@@ -162,6 +167,15 @@ pub fn strip_ansi(input: &str) -> String {
 /// assert_eq!(sessions[0].state, SessionState::Running);
 /// assert_eq!(sessions[1].name.as_str(), "work");
 /// assert_eq!(sessions[1].state, SessionState::Exited);
+///
+/// // `notes old` is not the session `notes`.
+/// let raw = "\
+/// notes old [Created 9s ago] (EXITED - attach to resurrect)
+/// notes [Created 2s ago]
+/// ";
+/// let sessions = parse_sessions(raw);
+/// assert_eq!(sessions.len(), 1);
+/// assert_eq!(sessions[0].state, SessionState::Running);
 /// ```
 pub fn parse_sessions(output: &str) -> Vec<Session> {
     let mut running = Vec::new();
@@ -175,25 +189,12 @@ pub fn parse_sessions(output: &str) -> Vec<Session> {
             continue;
         }
 
-        let mut parts = line.splitn(2, char::is_whitespace);
-        let Some(token) = parts.next() else {
-            continue;
-        };
-        let Ok(name) = SessionName::new(token) else {
+        let Some(ListingLine { name, state, .. }) = parse_listing_line(&clean) else {
             continue;
         };
         if !seen.insert(name.clone()) {
             continue;
         }
-
-        let rest = parts.next().unwrap_or("");
-        let state = if rest.contains("(EXITED") {
-            SessionState::Exited
-        } else if rest.contains("(current)") {
-            SessionState::Current
-        } else {
-            SessionState::Running
-        };
 
         let session = Session { name, state };
         if state == SessionState::Exited {

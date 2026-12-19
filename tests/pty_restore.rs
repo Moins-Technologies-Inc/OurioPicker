@@ -53,13 +53,21 @@ impl Stage {
             dir.path(),
             "zellij",
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n\
                  if [ \"$1\" = list-sessions ]; then {list}; fi\n\
                  if [ \"$1\" = delete-session ]; then echo 'Session: deleted.'; exit {delete_exit}; fi\n\
-                 if [ -e '{}' ]; then echo finished; else echo running; fi > '{}'\nexit 0\n",
-                p("zellij-calls"),
-                p("helper-finished"),
-                p("helper-state-at-attach"),
+                 if [ -e '{wait}' ]; then\n  n=0\n\
+                 \x20 while [ ! -e '{started}' ] && [ \"$n\" -lt 60 ]; do\n\
+                 \x20   /usr/bin/sleep 0.05\n    n=$((n + 1))\n  done\nfi\n\
+                 if [ -e '{started}' ]; then echo started; else echo not-started; fi > '{seen}'\n\
+                 if [ -e '{finished}' ]; then echo finished; else echo running; fi > '{state}'\n\
+                 exit 0\n",
+                calls = p("zellij-calls"),
+                wait = p("wait-for-helper"),
+                started = p("helper-started"),
+                seen = p("helper-started-at-attach"),
+                finished = p("helper-finished"),
+                state = p("helper-state-at-attach"),
             ),
         );
         let shell = write_exec(
@@ -74,13 +82,21 @@ impl Stage {
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n\
                  a=$(/usr/bin/readlink /proc/$$/fd/0)\nb=$(/usr/bin/readlink /proc/$$/fd/1)\n\
                  c=$(/usr/bin/readlink /proc/$$/fd/2)\nprintf '%s\\n' \"$a\" \"$b\" \"$c\" > '{}'\n\
-                 /usr/bin/sleep 1\n: > '{}'\nexit 0\n",
+                 : > '{}'\n/usr/bin/sleep 1\n: > '{}'\nexit 0\n",
                 p("helper-argv"),
                 p("helper-fds"),
+                p("helper-started"),
                 p("helper-finished"),
             ),
         );
         Self { dir, shell, helper }
+    }
+
+    /// Make the fake `zellij` client wait, at most 3 s, for the helper's `helper-started` file
+    /// before it records whether the helper had started. A helper started before the client
+    /// shows up within milliseconds; one started after the client ended never does.
+    fn wait_for_helper(&self) {
+        std::fs::write(self.path("wait-for-helper"), "").unwrap();
     }
 
     fn path(&self, file: &str) -> PathBuf {
@@ -133,6 +149,7 @@ const ATTACH_WORK: &str = "attach work options --on-force-close detach";
 #[test]
 fn after_resurrect_starts_the_helper_for_an_exited_session_only() {
     let stage = Stage::new(&Listing::Sessions(TWO_SESSIONS), 0);
+    stage.wait_for_helper();
     let helper = stage.helper.to_str().unwrap();
     // Rows: `live` (running) first, then `work` (exited).
     let out = stage.run(
@@ -144,8 +161,14 @@ fn after_resurrect_starts_the_helper_for_an_exited_session_only() {
         ],
     );
     assert_ok(&out);
-    // Attach without --force-run-commands, and the helper was still running when it started.
+    // Attach without --force-run-commands; the helper had started before the client ended and
+    // was still running then.
     assert_eq!(stage.calls(), [LIST, ATTACH_WORK]);
+    assert_eq!(
+        lines_of(&stage.path("helper-started-at-attach")),
+        ["started"],
+        "the helper was not started before the Zellij client ended"
+    );
     assert_eq!(lines_of(&stage.path("helper-state-at-attach")), ["running"]);
     assert!(wait_for_file(&stage.path("helper-finished"), 5000));
     assert_eq!(
@@ -328,6 +351,33 @@ fn delete_with_yes_runs_zellij_delete_session_for_that_name() {
         assert_eq!(stage.calls(), [LIST, "delete-session work"]);
         assert!(stage.path("shell-ran").exists());
     }
+}
+
+#[test]
+fn a_session_with_a_space_in_its_name_is_never_shown_or_deleted_as_another() {
+    // Zellij accepts `notes old` as a name. Its line must not become a row called `notes`
+    // (with the age of the other session), and delete must act on the real `notes` only.
+    let listing = "\
+notes old [Created 9s ago] (EXITED - attach to resurrect)
+notes [Created 2s ago] (EXITED - attach to resurrect)
+";
+    let stage = Stage::new(&Listing::Sessions(listing), 0);
+    let out = stage.run(
+        &[],
+        &[
+            Step::Expect("> notes [exited] 2s"),
+            Step::Send(b"d"),
+            Step::Expect("Delete this session?"),
+            Step::Send(b"y"),
+            Step::Expect("Session deleted."),
+            Step::Send(b"s"),
+        ],
+    );
+    assert_ok(&out);
+    assert_eq!(stage.calls(), [LIST, "delete-session notes"]);
+    let text = screen(&out);
+    assert!(!text.contains("notes old"), "{}", text.escape_debug());
+    assert!(!text.contains("9s"), "{}", text.escape_debug());
 }
 
 #[test]

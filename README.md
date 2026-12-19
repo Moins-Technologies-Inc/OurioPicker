@@ -23,6 +23,10 @@ Enter: open | n: new | d: delete | s/Esc: shell
 - `d` or the Delete key on an exited session asks `Delete this session?`; only `y` runs `zellij delete-session <name>`. A running session cannot be deleted from the picker, and nothing is ever deleted automatically.
 - Attaching to an exited session resurrects it without `--force-run-commands`: every restored command pane waits for Enter, as Zellij does by default.
 
+Limits:
+
+- A session is shown only when its name is one the picker accepts: letters, digits, dot, dash and underscore, at most 64 characters, not starting with a dot or a dash. Zellij itself accepts more (a name with a space, for example). Such a session is not listed, and it is never shown, opened or deleted under the name of another session; use `zellij attach "<name>"` for it.
+
 Options (without a subcommand):
 
 | Option | Effect |
