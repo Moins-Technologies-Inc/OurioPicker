@@ -224,6 +224,34 @@ fn a_helper_that_fails_or_does_not_exist_changes_nothing() {
     assert!(!absent.path("helper-argv").exists());
 }
 
+#[test]
+fn a_program_that_is_not_an_absolute_path_is_never_started() {
+    let fakes = Fakes::new(0);
+    // A relative path that does lead to the fake helper from the current directory.
+    let cwd = std::env::current_dir().unwrap();
+    let mut relative = PathBuf::new();
+    for _ in cwd.components().skip(1) {
+        relative.push("..");
+    }
+    relative.push(
+        fakes
+            .helper
+            .canonicalize()
+            .unwrap()
+            .strip_prefix("/")
+            .unwrap(),
+    );
+    assert!(relative.is_relative() && relative.is_file(), "{relative:?}");
+
+    assert_eq!(fakes.run(&Choice::Attach(name("work")), Some(&relative)), 0);
+    assert_eq!(
+        lines_of(&fakes.path("zellij-argv")),
+        ["attach", "work", "options", "--on-force-close", "detach"]
+    );
+    assert!(!wait_for_file(&fakes.path("helper-started"), 400));
+    assert!(!fakes.path("helper-argv").exists());
+}
+
 // ---- --new-when-empty --------------------------------------------------------------------
 
 #[test]

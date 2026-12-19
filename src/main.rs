@@ -40,11 +40,18 @@ struct Cli {
 /// Options of the picker itself (no subcommand).
 #[derive(Debug, clap::Args)]
 struct PickerOptions {
-    /// Start `<PROGRAM> start-held --session <name>` just before attaching to an exited session.
+    /// Start `<PROGRAM> start-held --session <name>` just before attaching to an exited session
+    /// (PROGRAM: an absolute path).
     ///
     /// The program is started for an exited (resurrected) session only, with the session name as
     /// one argument and null standard streams. It is not waited for, and its failure is ignored.
-    #[arg(long, value_name = "PROGRAM")]
+    /// PROGRAM must be an absolute path: a bare name or a relative path is refused.
+    #[arg(
+        long,
+        value_name = "PROGRAM",
+        value_parser = absolute_program,
+        value_hint = clap::ValueHint::AnyPath
+    )]
     after_resurrect: Option<PathBuf>,
     /// Start a new session without showing the picker when no session exists.
     ///
@@ -52,6 +59,17 @@ struct PickerOptions {
     /// the picker is shown.
     #[arg(long)]
     new_when_empty: bool,
+}
+
+/// The value of `--after-resurrect`: a path that is absolute, so that what runs depends neither
+/// on `PATH` nor on the directory the terminal starts in.
+fn absolute_program(value: &str) -> Result<PathBuf, String> {
+    let program = PathBuf::from(value);
+    if program.is_absolute() {
+        Ok(program)
+    } else {
+        Err("PROGRAM must be an absolute path (for example /usr/bin/ourio-hermes)".to_owned())
+    }
 }
 
 #[derive(Debug, Subcommand)]

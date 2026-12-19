@@ -301,6 +301,55 @@ fn symbolic_links_are_not_followed() {
 }
 
 #[test]
+fn a_contract_version_directory_that_is_a_link_is_not_followed() {
+    let beta = fixture(BETA, "session-metadata.kdl");
+    let cache = TempDir::new().unwrap();
+    let zellij = cache.path().join("zellij");
+    fs::create_dir_all(&zellij).unwrap();
+    // The only `contract_version_<n>` is a link to a directory with readable session files.
+    std::os::unix::fs::symlink(
+        fixture_cache().join("zellij/contract_version_1"),
+        zellij.join("contract_version_7"),
+    )
+    .unwrap();
+    assert!(matches!(
+        session_info_dir(&zellij),
+        Err(MetadataError::NoSessionInfo)
+    ));
+    assert!(load_session_details(Some(cache.path().as_os_str()), None).is_empty());
+
+    // A real directory with a lower number next to it is the one that is read.
+    let real = zellij.join("contract_version_2/session_info/aaaaaaaaaaaa");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("session-metadata.kdl"), &beta).unwrap();
+    assert_eq!(
+        session_info_dir(&zellij).unwrap(),
+        zellij.join("contract_version_2/session_info")
+    );
+    let details = load_session_details(Some(cache.path().as_os_str()), None);
+    assert!(details.contains_key(&name("t4-beta")));
+    assert_eq!(details.len(), 1);
+}
+
+#[test]
+fn at_most_1024_folders_are_looked_at() {
+    let dir = TempDir::new().unwrap();
+    let info = dir.path().join("session_info");
+    fs::create_dir(&info).unwrap();
+    for i in 0..1030 {
+        let folder = info.join(format!("{i:012x}"));
+        fs::create_dir(&folder).unwrap();
+        fs::write(
+            folder.join("session-metadata.kdl"),
+            format!("name \"s{i}\"\ntabs {{\n    tab\n}}\n"),
+        )
+        .unwrap();
+    }
+    // Every folder names its own session, so each one that is looked at gives one entry.
+    assert_eq!(read_session_details(&info).unwrap().len(), 1024);
+}
+
+#[test]
 fn a_missing_directory_is_an_error_and_loading_falls_back_to_nothing() {
     let dir = TempDir::new().unwrap();
     assert!(matches!(

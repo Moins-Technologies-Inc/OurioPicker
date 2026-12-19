@@ -350,6 +350,14 @@ fn delete_with_yes_runs_zellij_delete_session_for_that_name() {
         assert_ok(&out);
         assert_eq!(stage.calls(), [LIST, "delete-session work"]);
         assert!(stage.path("shell-ran").exists());
+        // What `zellij delete-session` prints never reaches the terminal: the picker says
+        // "Session deleted." itself; the fake prints Zellij's "Session: deleted.".
+        let text = screen(&out);
+        assert!(
+            !text.contains("Session: deleted."),
+            "{}",
+            text.escape_debug()
+        );
     }
 }
 
@@ -439,6 +447,12 @@ fn a_failing_delete_is_reported_and_the_picker_goes_on() {
     assert_ok(&out);
     // The row is still there and still selected: Enter attaches to it.
     assert_eq!(stage.calls(), [LIST, "delete-session work", ATTACH_WORK]);
+    let text = screen(&out);
+    assert!(
+        !text.contains("Session: deleted."),
+        "{}",
+        text.escape_debug()
+    );
 }
 
 // ---- rows --------------------------------------------------------------------------------
@@ -535,6 +549,7 @@ fn help_and_completions_list_the_new_options() {
     assert!(help.status.success());
     let text = String::from_utf8_lossy(&help.stdout).into_owned();
     assert!(text.contains("--after-resurrect <PROGRAM>"), "{text}");
+    assert!(text.contains("absolute path"), "{text}");
     assert!(text.contains("--new-when-empty"), "{text}");
     for shell in ["bash", "fish", "zsh"] {
         let out = cli(&["completions", shell]);
@@ -555,11 +570,33 @@ fn the_new_options_are_refused_where_they_would_be_ignored() {
     // Together with a subcommand, which never shows the picker.
     for args in [
         ["--new-when-empty", "print-config", "--terminal", "rio"].as_slice(),
-        ["--after-resurrect", "x", "completions", "bash"].as_slice(),
+        ["--after-resurrect", "/x", "completions", "bash"].as_slice(),
         ["print-config", "--terminal", "rio", "--new-when-empty"].as_slice(),
     ] {
         let out = cli(args);
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("absolute path"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn after_resurrect_requires_an_absolute_path() {
+    // A bare name would be looked up on PATH and a relative path depends on the directory the
+    // terminal starts in: both are refused before anything runs.
+    for value in [
+        "ourio-hermes",
+        "bin/ourio-hermes",
+        "./ourio-hermes",
+        "../ourio-hermes",
+        "~/ourio-hermes",
+    ] {
+        let out = cli(&["--after-resurrect", value]);
+        assert_eq!(out.status.code(), Some(2), "{value}");
+        assert!(out.stdout.is_empty(), "{value}");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(err.contains("--after-resurrect"), "{value}: {err}");
+        assert!(err.contains("absolute path"), "{value}: {err}");
     }
 }

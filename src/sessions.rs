@@ -3,14 +3,18 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
+use crate::bounded::{BoundedError, output_within};
 use crate::listing::{ListingLine, parse_listing_line};
 use crate::name::SessionName;
 
 const NO_SESSIONS_MARKER: &str = "No active zellij sessions found.";
+/// `zellij list-sessions` answers within milliseconds; one that has not ended after this long
+/// is ended, and the listing fails with [`SessionListError::TimedOut`].
+const LIST_TIME_LIMIT: Duration = Duration::from_secs(5);
 
 /// Lifecycle state of a discovered Zellij session.
 ///
@@ -89,6 +93,12 @@ pub enum SessionListError {
         /// UTF-8 decoding error.
         #[source]
         source: std::string::FromUtf8Error,
+    },
+    /// `zellij list-sessions` had not ended when its time limit passed; it was ended.
+    #[error("zellij list-sessions did not finish within {limit:?}")]
+    TimedOut {
+        /// The time limit that passed.
+        limit: Duration,
     },
 }
 
@@ -243,6 +253,9 @@ pub fn list_sessions_with(zellij_bin: &Path) -> Result<Vec<Session>, SessionList
 /// for [`parse_sessions`] or [`parse_session_rows`](crate::parse_session_rows). No session at
 /// all gives an empty text.
 ///
+/// The call has a time limit of 5 s. A `zellij` that has not ended by then is killed and the
+/// result is [`SessionListError::TimedOut`], so a Zellij that hangs cannot hang the caller.
+///
 /// # Examples
 ///
 /// ```no_run
@@ -254,13 +267,27 @@ pub fn list_sessions_with(zellij_bin: &Path) -> Result<Vec<Session>, SessionList
 /// # Ok::<(), ouro_terminal_picker::SessionListError>(())
 /// ```
 pub fn list_sessions_output_with(zellij_bin: &Path) -> Result<String, SessionListError> {
+    list_sessions_output_within(zellij_bin, LIST_TIME_LIMIT)
+}
+
+/// [`list_sessions_output_with`] with the time limit given by the caller.
+pub(crate) fn list_sessions_output_within(
+    zellij_bin: &Path,
+    limit: Duration,
+) -> Result<String, SessionListError> {
     let _span = tracing::debug_span!("list_sessions").entered();
     let started = Instant::now();
 
-    let output = Command::new(zellij_bin)
-        .args(["list-sessions", "--no-formatting"])
-        .output()
-        .map_err(|source| SessionListError::SpawnFailed { source })?;
+    let mut cmd = Command::new(zellij_bin);
+    cmd.args(["list-sessions", "--no-formatting"]);
+    let output = output_within(&mut cmd, limit).map_err(|err| match err {
+        BoundedError::Io(source) => SessionListError::SpawnFailed { source },
+        BoundedError::TimedOut => {
+            let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+            tracing::warn!(limit_ms, "session listing timed out; zellij was ended");
+            SessionListError::TimedOut { limit }
+        }
+    })?;
 
     let stdout = String::from_utf8(output.stdout)
         .map_err(|source| SessionListError::InvalidUtf8 { source })?;
@@ -455,6 +482,43 @@ good [Created 5s ago] (EXITED - attach to resurrect)
             }
         ));
         assert!(err.to_string().contains("permission denied on socket"));
+    }
+
+    #[test]
+    fn a_listing_that_hangs_is_ended_at_the_time_limit() {
+        let dir = TempDir::new().unwrap();
+        let pid_file = dir.path().join("pid");
+        let fake = write_script(
+            &dir,
+            "zellij",
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec /usr/bin/sleep 30\n",
+                pid_file.display()
+            ),
+        );
+        let limit = Duration::from_millis(500);
+        let started = Instant::now();
+        let err = list_sessions_output_within(&fake, limit).expect_err("must time out");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(matches!(err, SessionListError::TimedOut { limit: l } if l == limit));
+        assert_eq!(
+            err.to_string(),
+            "zellij list-sessions did not finish within 500ms"
+        );
+        // The fake zellij was killed and reaped: its process entry is gone.
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        assert!(!Path::new("/proc").join(pid.trim()).exists());
+    }
+
+    #[test]
+    fn the_default_time_limit_of_the_listing_reads_as_five_seconds() {
+        let err = SessionListError::TimedOut {
+            limit: LIST_TIME_LIMIT,
+        };
+        assert_eq!(
+            err.to_string(),
+            "zellij list-sessions did not finish within 5s"
+        );
     }
 
     #[test]

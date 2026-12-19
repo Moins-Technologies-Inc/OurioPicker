@@ -8,6 +8,7 @@ use crate::metadata::SessionDetails;
 use crate::name::SessionName;
 use crate::sanitize::strip_controls;
 use crate::sessions::{Session, SessionState, parse_sessions, strip_ansi};
+use crate::width::{display_width, head_within, tail_within};
 
 /// The picker shows at most this many session rows; the rest is behind the "older" entry.
 ///
@@ -20,7 +21,7 @@ use crate::sessions::{Session, SessionState, parse_sessions, strip_ansi};
 /// ```
 pub const MAX_VISIBLE_SESSIONS: usize = 15;
 
-/// A directory that does not fit is cut on the left, but never to fewer characters than this
+/// A directory that does not fit is cut on the left, but never to fewer columns than this
 /// (the cut marker included); below that it is left out.
 const MIN_DIRECTORY_WIDTH: usize = 8;
 /// An age that could not be parsed is kept as text of at most this many characters.
@@ -203,14 +204,17 @@ pub fn display_directory(raw: &str, home: Option<&str>) -> String {
     }
 }
 
-/// The text of one session row, at most `width` characters wide.
+/// The text of one session row, at most `width` terminal columns wide.
 ///
 /// The full row is `<marker><name> <state> <age> <tab count> <directory>`. Details are added in
 /// that order for as long as they fit, and the first one that does not fit ends the row: the
 /// directory goes first, then the tab count, then the age. A directory that does not fit whole
-/// keeps its end behind a `<` cut marker when at least 8 characters are left for it. Name and
+/// keeps its end behind a `<` cut marker when at least 8 columns are left for it. Name and
 /// state are never dropped; when even they do not fit, the row is cut with a `~` at the end.
 /// Age text and directory are cleaned with [`strip_controls`] here, whatever their source.
+///
+/// Width is counted in columns, not characters: an East Asian wide or full-width character and
+/// an emoji count as two, so a row that holds them does not wrap into the next line.
 ///
 /// # Examples
 ///
@@ -229,6 +233,13 @@ pub fn display_directory(raw: &str, home: Option<&str>) -> String {
 /// );
 /// // The smallest supported width: name, state and age.
 /// assert_eq!(session_row_text("> ", "work", "[exited]", &details, 20), "> work [exited] 2h");
+///
+/// // Six wide characters take twelve columns: at 39 columns the directory is cut.
+/// let wide = RowDetails { directory: Some("/srv/日本語のメモ".to_owned()), ..details };
+/// assert_eq!(
+///     session_row_text("> ", "work", "[exited]", &wide, 39),
+///     "> work [exited] 2h 3 tabs <日本語のメモ"
+/// );
 /// ```
 pub fn session_row_text(
     marker: &str,
@@ -238,7 +249,7 @@ pub fn session_row_text(
     width: usize,
 ) -> String {
     let mut line = format!("{marker}{name} {tag}");
-    let mut used = line.chars().count();
+    let mut used = display_width(&line);
     if used > width {
         return truncate(&line, width);
     }
@@ -255,7 +266,7 @@ pub fn session_row_text(
         _ => format!("{count} tabs"),
     });
     for part in [age, tabs].into_iter().flatten() {
-        let needed = part.chars().count() + 1;
+        let needed = display_width(&part) + 1;
         if used + needed > width {
             return line;
         }
@@ -267,27 +278,27 @@ pub fn session_row_text(
     let directory = details.directory.as_deref().map(strip_controls);
     if let Some(directory) = directory.filter(|dir| !dir.is_empty()) {
         let room = width.saturating_sub(used + 1);
-        let length = directory.chars().count();
-        if length <= room {
+        if display_width(&directory) <= room {
             line.push(' ');
             line.push_str(&directory);
         } else if room >= MIN_DIRECTORY_WIDTH {
             line.push_str(" <");
-            line.extend(directory.chars().skip(length - (room - 1)));
+            line.push_str(tail_within(&directory, room - 1));
         }
     }
     line
 }
 
-/// `text` cut to `max_chars` characters, with a `~` in the last place when something was cut.
-pub(crate) fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
+/// `text` cut to `max_columns` terminal columns, with a `~` in the last place when something
+/// was cut.
+pub(crate) fn truncate(text: &str, max_columns: usize) -> String {
+    if display_width(text) <= max_columns {
         return text.to_owned();
     }
-    if max_chars <= 1 {
-        return text.chars().take(max_chars).collect();
+    if max_columns <= 1 {
+        return head_within(text, max_columns).to_owned();
     }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
+    let mut out = head_within(text, max_columns - 1).to_owned();
     out.push('~');
     out
 }

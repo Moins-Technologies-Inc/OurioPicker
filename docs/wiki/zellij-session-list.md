@@ -46,6 +46,7 @@ Note: setting only `ZELLIJ_SOCKET_DIR` is not enough to isolate exited sessions 
    - create named: `zellij attach --create <name> options --on-force-close detach`
    - create unnamed: `zellij options --on-force-close detach`
    - attach never passes `--force-run-commands`: a resurrected session keeps its command panes waiting for Enter.
+7. **Time limits:** `zellij list-sessions` and `zellij delete-session` each get 5 s (`src/bounded.rs`). A call that has not ended by then is killed and reaped and reported as a failure (`SessionListError::TimedOut`, `DeleteError::TimedOut`), so a Zellij that hangs cannot hang the picker or leave the terminal in raw mode. Only that one process is killed; nothing waits for a process it may have started.
 
 ## Age and order (Zellij 0.46.1, measured 2026-12-19 on disposable sessions)
 

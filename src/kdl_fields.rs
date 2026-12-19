@@ -27,7 +27,7 @@ const MAX_DEPTH: usize = 128;
 ///     Err(KdlFieldError::UnterminatedString)
 /// );
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Debug, PartialEq, Eq, Error)]
 pub enum KdlFieldError {
     /// A quoted string has no closing quote.
     #[error("a quoted string is not closed")]

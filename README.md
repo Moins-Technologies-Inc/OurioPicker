@@ -26,12 +26,15 @@ Enter: open | n: new | d: delete | s/Esc: shell
 Limits:
 
 - A session is shown only when its name is one the picker accepts: letters, digits, dot, dash and underscore, at most 64 characters, not starting with a dot or a dash. Zellij itself accepts more (a name with a space, for example). Such a session is not listed, and it is never shown, opened or deleted under the name of another session; use `zellij attach "<name>"` for it.
+- A session that was ended with `zellij kill-session` shows name and age only: Zellij removes the file that holds its name, so its tab count and directory cannot be matched to it (details in [Zellij saved session metadata](docs/wiki/session-metadata.md)).
+- Row width is counted in terminal columns: East Asian wide and full-width characters and emoji count as two, from a small table in `src/width.rs`. A terminal that draws some other character two columns wide can still wrap a row that holds it.
+- `zellij list-sessions` and `zellij delete-session` each get 5 s. After that the call is ended: the picker shows `Could not list Zellij sessions: ...` (New session and Plain shell stay available) or `Could not delete the session.`, and goes on.
 
 Options (without a subcommand):
 
 | Option | Effect |
 |---|---|
-| `--after-resurrect <PROGRAM>` | When the chosen session is an exited one, start `<PROGRAM> start-held --session <name>` just before the Zellij client runs: by argument list, with null standard streams, not waited for, failures ignored. Never for a running or a new session. Ourio passes its helper here. |
+| `--after-resurrect <PROGRAM>` | When the chosen session is an exited one, start `<PROGRAM> start-held --session <name>` just before the Zellij client runs: by argument list, with null standard streams, not waited for, failures ignored. Never for a running or a new session. `<PROGRAM>` must be an absolute path; a bare name or a relative path is refused with exit status 2. Ourio passes its helper here. |
 | `--new-when-empty` | When Zellij lists no session at all (running or exited), start a new session without showing the picker. If the list cannot be read, the picker is shown with the error. |
 
 Without these options the behaviour is the one of 0.1.

@@ -2,6 +2,7 @@
 //! and terminal configuration helper for Kitty and Rio/Ourio.
 
 pub mod age;
+mod bounded;
 pub mod config;
 pub mod kdl_fields;
 pub mod launch;
@@ -16,6 +17,7 @@ pub mod rows;
 pub mod sanitize;
 pub mod sessions;
 pub mod term;
+mod width;
 
 pub use age::Age;
 pub use config::{ConfigError, ConfigPlan, FileOp, TerminalKind, apply_plan};

@@ -22,7 +22,7 @@ const MINUTE: u64 = 60;
 /// assert_eq!(age.compact(), "10d");
 /// assert!(Age::from_secs(8) < age);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Age(u64);
 
 impl Age {

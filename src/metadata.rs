@@ -18,8 +18,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -114,6 +115,8 @@ fn absolute(value: Option<&OsStr>) -> Option<&Path> {
 
 /// The `session_info` directory of the newest `contract_version_<n>` inside `cache_dir`.
 ///
+/// A `contract_version_<n>` or `session_info` that is a symbolic link is not used.
+///
 /// # Examples
 ///
 /// ```
@@ -134,7 +137,11 @@ pub fn session_info_dir(cache_dir: &Path) -> Result<PathBuf, MetadataError> {
         else {
             continue;
         };
-        let info = entry.path().join("session_info");
+        let contract = entry.path();
+        if !is_real_dir(&contract) {
+            continue;
+        }
+        let info = contract.join("session_info");
         if is_real_dir(&info) && newest.as_ref().is_none_or(|(best, _)| version > *best) {
             newest = Some((version, info));
         }
@@ -254,16 +261,134 @@ fn is_real_dir(path: &Path) -> bool {
 }
 
 /// The UTF-8 text of a regular file of at most [`MAX_FILE_BYTES`]; `None` for anything else.
+///
+/// The path is checked first (a symbolic link is refused there), then the opened handle is
+/// checked again: between the two, the path may have come to name something else.
 fn read_small_file(path: &Path) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
         return None;
     }
+    read_open_file(open_for_reading(path).ok()?)
+}
+
+/// `O_NONBLOCK` as Linux defines it on x86_64 and aarch64; the standard library does not
+/// export the constant. On any other target the flag is left out and the open is a plain one.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const OPEN_NONBLOCK: i32 = 0o4000;
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+const OPEN_NONBLOCK: i32 = 0;
+
+/// Open `path` for reading without waiting: a FIFO put in place of a session file would block
+/// a plain open until a writer appears. The flag changes nothing for a regular file.
+fn open_for_reading(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_NONBLOCK)
+        .open(path)
+}
+
+/// The UTF-8 text behind an open handle when the handle itself is a regular file of at most
+/// [`MAX_FILE_BYTES`]; `None` for a FIFO, a device, a directory or a larger file.
+fn read_open_file(file: File) -> Option<String> {
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() > MAX_FILE_BYTES {
+        return None;
+    }
     let mut text = String::new();
-    File::open(path)
-        .ok()?
-        .take(MAX_FILE_BYTES + 1)
+    file.take(MAX_FILE_BYTES + 1)
         .read_to_string(&mut text)
         .ok()?;
     (u64::try_from(text.len()).ok()? <= MAX_FILE_BYTES).then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// Run `work` on another thread and give its result, or `None` when it has not finished
+    /// within two seconds (it is then left behind, blocked).
+    fn within_two_seconds<T: Send + 'static>(
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        rx.recv_timeout(Duration::from_secs(2)).ok()
+    }
+
+    fn make_fifo(dir: &TempDir) -> PathBuf {
+        let fifo = dir.path().join("session-metadata.kdl");
+        let made = Command::new("/usr/bin/mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success());
+        fifo
+    }
+
+    #[test]
+    fn an_open_handle_that_is_not_a_regular_file_is_not_read() {
+        // The path was a regular file when it was checked and something else when it was
+        // opened: the check on the handle is the one that counts.
+        let device = File::open("/dev/null").unwrap();
+        assert_eq!(read_open_file(device), None);
+        let dir = TempDir::new().unwrap();
+        assert_eq!(read_open_file(File::open(dir.path()).unwrap()), None);
+    }
+
+    #[test]
+    fn an_open_handle_on_a_small_regular_file_is_read() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("session-metadata.kdl");
+        fs::write(&path, "name \"x\"\n").unwrap();
+        let text = read_open_file(open_for_reading(&path).unwrap());
+        assert_eq!(text.as_deref(), Some("name \"x\"\n"));
+        assert_eq!(read_small_file(&path).as_deref(), Some("name \"x\"\n"));
+    }
+
+    #[test]
+    fn an_open_handle_on_a_file_over_the_size_bound_is_not_read() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("session-layout.kdl");
+        let big = "x".repeat(usize::try_from(MAX_FILE_BYTES).unwrap() + 1);
+        fs::write(&path, big).unwrap();
+        assert_eq!(read_open_file(File::open(&path).unwrap()), None);
+        fs::write(&path, "y".repeat(usize::try_from(MAX_FILE_BYTES).unwrap())).unwrap();
+        let text = read_open_file(File::open(&path).unwrap()).unwrap();
+        assert_eq!(u64::try_from(text.len()).unwrap(), MAX_FILE_BYTES);
+    }
+
+    #[test]
+    fn opening_a_fifo_does_not_block_and_it_is_not_read() {
+        // A FIFO without a writer blocks a plain open for reading until one appears.
+        let dir = TempDir::new().unwrap();
+        let fifo = make_fifo(&dir);
+        let read = within_two_seconds(move || {
+            open_for_reading(&fifo)
+                .map(read_open_file)
+                .map_err(|err| err.kind())
+        });
+        assert_eq!(read, Some(Ok(None)), "the open blocked on the FIFO");
+    }
+
+    #[test]
+    fn a_fifo_in_place_of_a_session_file_is_skipped() {
+        let dir = TempDir::new().unwrap();
+        let fifo = make_fifo(&dir);
+        assert_eq!(
+            within_two_seconds(move || read_small_file(&fifo)),
+            Some(None)
+        );
+    }
 }

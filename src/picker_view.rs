@@ -12,6 +12,9 @@ const LIST_HELP: &str = "Enter: open | n: new | d: delete | s/Esc: shell";
 impl Picker {
     /// Render the picker as plain, width-bounded lines suitable for terminals `20x5` and wider.
     ///
+    /// No line takes more than `width` terminal columns (a wide character counts as two) and
+    /// there are at most `height` lines.
+    ///
     /// Uses text-only markers (`> `, `[current]`, `[running]`, `[exited]`) and no colour escapes.
     /// A session row shows name, state, age, tab count and directory as far as they are known
     /// and fit (see [`session_row_text`]). No line holds a control character: every text that
@@ -80,7 +83,7 @@ impl Picker {
         lines
     }
 
-    /// One line per entry, each at most `max_w` characters: the shown sessions, "older" when
+    /// One line per entry, each at most `max_w` columns: the shown sessions, "older" when
     /// sessions are hidden, New session, Plain shell.
     fn list_rows(&self, max_w: usize) -> Vec<String> {
         let marker = |index: usize| if index == self.selected { "> " } else { "  " };

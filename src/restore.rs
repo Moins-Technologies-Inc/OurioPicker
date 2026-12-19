@@ -4,12 +4,18 @@
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 use thiserror::Error;
 
+use crate::bounded::{BoundedError, status_within};
 use crate::launch::{Choice, LaunchError, exec_shell, zellij_command_with};
 use crate::name::SessionName;
 use crate::sessions::SessionState;
+
+/// `zellij delete-session` ends within milliseconds; one that has not ended after this long is
+/// ended, and the deletion fails with [`DeleteError::TimedOut`].
+const DELETE_TIME_LIMIT: Duration = Duration::from_secs(5);
 
 /// Failure of `zellij delete-session`. The text never holds the session name.
 ///
@@ -36,6 +42,13 @@ pub enum DeleteError {
     Failed {
         /// Exit code, if the process ended normally.
         status: Option<i32>,
+    },
+    /// `zellij delete-session` had not ended when its time limit passed; it was ended. Whether
+    /// the session still exists is not known.
+    #[error("zellij delete-session did not finish within {limit:?}")]
+    TimedOut {
+        /// The time limit that passed.
+        limit: Duration,
     },
 }
 
@@ -85,8 +98,14 @@ pub fn needs_after_resurrect(choice: &Choice, state: Option<SessionState>) -> bo
 }
 
 /// Start the `--after-resurrect` program without waiting for it. A failure is logged (without
-/// the session name or the program) and otherwise ignored.
+/// the session name or the program) and otherwise ignored. A program that is not given as an
+/// absolute path is not started: a bare name would be looked up on `PATH`, and a relative path
+/// depends on the directory the picker was started in.
 fn spawn_after_resurrect(program: &Path, session: &SessionName) -> Option<Child> {
+    if !program.is_absolute() {
+        tracing::warn!("after-resurrect program is not an absolute path; not started");
+        return None;
+    }
     match after_resurrect_command(program, session).spawn() {
         Ok(child) => {
             tracing::debug!("after-resurrect program started");
@@ -104,7 +123,8 @@ fn spawn_after_resurrect(program: &Path, session: &SessionName) -> Option<Child>
 ///
 /// The caller passes `after_resurrect` only when [`needs_after_resurrect`] says so. The program
 /// is not waited for and its failure changes nothing; it is never started for
-/// [`Choice::Create`] or [`Choice::Shell`], whatever is passed.
+/// [`Choice::Create`] or [`Choice::Shell`], whatever is passed, and never when its path is not
+/// an absolute one.
 ///
 /// # Examples
 ///
@@ -191,7 +211,9 @@ pub fn delete_session_command(zellij_bin: &Path, name: &SessionName) -> Command 
 
 /// Delete an exited session with `zellij delete-session <name>`.
 ///
-/// Zellij's output is captured and dropped, so it cannot disturb the picker's screen.
+/// Zellij's output is discarded, so it cannot disturb the picker's screen. The call has a time
+/// limit of 5 s: a `zellij` that has not ended by then is killed and the result is
+/// [`DeleteError::TimedOut`], so a Zellij that hangs cannot hang the picker.
 ///
 /// # Examples
 ///
@@ -203,18 +225,35 @@ pub fn delete_session_command(zellij_bin: &Path, name: &SessionName) -> Command 
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn delete_session(zellij_bin: &Path, name: &SessionName) -> Result<(), DeleteError> {
-    let output = delete_session_command(zellij_bin, name)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|source| {
+    delete_session_within(zellij_bin, name, DELETE_TIME_LIMIT)
+}
+
+/// [`delete_session`] with the time limit given by the caller.
+pub(crate) fn delete_session_within(
+    zellij_bin: &Path,
+    name: &SessionName,
+    limit: Duration,
+) -> Result<(), DeleteError> {
+    let mut cmd = delete_session_command(zellij_bin, name);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let status = status_within(&mut cmd, limit).map_err(|err| match err {
+        BoundedError::Io(source) => {
             tracing::warn!(kind = ?source.kind(), "session delete could not start");
             DeleteError::Spawn { source }
-        })?;
-    if output.status.success() {
+        }
+        BoundedError::TimedOut => {
+            let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+            tracing::warn!(limit_ms, "session delete timed out; zellij was ended");
+            DeleteError::TimedOut { limit }
+        }
+    })?;
+    if status.success() {
         tracing::info!("session deleted");
         Ok(())
     } else {
-        let status = output.status.code();
+        let status = status.code();
         tracing::warn!(status, "session delete failed");
         Err(DeleteError::Failed { status })
     }
@@ -237,4 +276,73 @@ pub fn delete_session(zellij_bin: &Path, name: &SessionName) -> Result<(), Delet
 /// ```
 pub fn should_skip_picker_when_empty(new_when_empty: bool, sessions: Option<usize>) -> bool {
     new_when_empty && sessions == Some(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::time::Instant;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// An executable script, written without a write descriptor left open in this process.
+    fn write_script(dir: &TempDir, body: &str) -> std::path::PathBuf {
+        let path = dir.path().join("zellij");
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 0755 \"$1\"", "sh"])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        path
+    }
+
+    #[test]
+    fn a_delete_that_hangs_is_ended_at_the_time_limit() {
+        let dir = TempDir::new().unwrap();
+        let pid_file = dir.path().join("pid");
+        let fake = write_script(
+            &dir,
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec /usr/bin/sleep 30\n",
+                pid_file.display()
+            ),
+        );
+        let name = SessionName::new("work").unwrap();
+        let limit = Duration::from_millis(500);
+        let started = Instant::now();
+        let err = delete_session_within(&fake, &name, limit).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(matches!(err, DeleteError::TimedOut { limit: l } if l == limit));
+        assert_eq!(
+            err.to_string(),
+            "zellij delete-session did not finish within 500ms"
+        );
+        // The fake zellij was killed and reaped: its process entry is gone.
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        assert!(!Path::new("/proc").join(pid.trim()).exists());
+    }
+
+    #[test]
+    fn a_delete_within_the_limit_reports_the_exit_status() {
+        let dir = TempDir::new().unwrap();
+        let name = SessionName::new("work").unwrap();
+        let ok = write_script(&dir, "#!/bin/sh\necho 'Session: deleted.'\nexit 0\n");
+        assert!(delete_session(&ok, &name).is_ok());
+        let dir = TempDir::new().unwrap();
+        let refused = write_script(&dir, "#!/bin/sh\necho refused >&2\nexit 1\n");
+        assert!(matches!(
+            delete_session(&refused, &name),
+            Err(DeleteError::Failed { status: Some(1) })
+        ));
+    }
 }
