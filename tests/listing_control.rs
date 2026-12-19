@@ -161,5 +161,5 @@ fn white_space_at_either_end_of_the_line_is_not_removed() {
     assert_no_session("\tnotes [Created 2s ago] \n");
     // Zellij ends the line of a running session with a space; more of them change nothing.
     assert_eq!(session_names("notes [Created 2s ago]   \n"), ["notes"]);
-    assert_eq!(session_names("notes [Created 2s ago]"), ["notes"]);
+    assert_eq!(session_names("notes [Created 2s ago]\n"), ["notes"]);
 }

@@ -17,6 +17,8 @@ use thiserror::Error;
 use crate::launch::Choice;
 use crate::name::SessionName;
 use crate::picker::{Key, Picker, Step};
+use crate::recheck::RefusedAttach;
+use crate::sessions::SessionState;
 
 static PANIC_HOOK_ONCE: Once = Once::new();
 
@@ -250,6 +252,8 @@ pub fn run_tui(picker: &mut Picker) -> Result<Choice, TerminalError> {
 /// exited session. `delete` returns whether the session is gone; the picker then drops the row
 /// or says that it could not be deleted, and goes on.
 ///
+/// Enter on a session row is not checked here; [`run_tui_checked`] does that.
+///
 /// # Examples
 ///
 /// ```no_run
@@ -266,6 +270,40 @@ pub fn run_tui_with(
     picker: &mut Picker,
     delete: &mut dyn FnMut(&SessionName) -> bool,
 ) -> Result<Choice, TerminalError> {
+    run_tui_checked(picker, delete, &mut |_, _| Ok(()))
+}
+
+/// Run the TUI like [`run_tui_with`], and call `check` when Enter is pressed on a session row,
+/// with the name of the row and the state the row shows.
+///
+/// When `check` passes, the result is [`Choice::Attach`] for that row. When it refuses, the
+/// picker takes the rows and the notice of the refusal
+/// ([`Picker::refuse_attach`]) and goes on: nothing is returned for that Enter.
+/// [`recheck_attach`](crate::recheck_attach) is the check the binary uses. `check` is called
+/// for no other key and never before the first key.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::path::Path;
+/// use ouro_terminal_picker::{
+///     Picker, SessionName, SessionState, delete_session, recheck_attach, run_tui_checked,
+/// };
+///
+/// let zellij = Path::new("/usr/bin/zellij");
+/// let mut picker = Picker::new(Vec::new(), None);
+/// let mut delete = |name: &SessionName| delete_session(zellij, name).is_ok();
+/// let mut check =
+///     |name: &SessionName, shown: SessionState| recheck_attach(zellij, name, shown);
+/// let choice = run_tui_checked(&mut picker, &mut delete, &mut check)?;
+/// println!("selected kind: {}", choice.kind());
+/// # Ok::<(), ouro_terminal_picker::TerminalError>(())
+/// ```
+pub fn run_tui_checked(
+    picker: &mut Picker,
+    delete: &mut dyn FnMut(&SessionName) -> bool,
+    check: &mut dyn FnMut(&SessionName, SessionState) -> Result<(), RefusedAttach>,
+) -> Result<Choice, TerminalError> {
     let _guard = TerminalGuard::enter()?;
     let no_color = no_color_enabled();
 
@@ -277,6 +315,16 @@ pub fn run_tui_with(
                     continue;
                 };
                 match picker.handle(key) {
+                    Step::Done(Choice::Attach(name)) => {
+                        // A row always has a state; without one nothing is opened.
+                        let Some(shown) = picker.session_state(&name) else {
+                            continue;
+                        };
+                        match check(&name, shown) {
+                            Ok(()) => return Ok(Choice::Attach(name)),
+                            Err(refused) => picker.refuse_attach(refused),
+                        }
+                    }
                     Step::Done(choice) => return Ok(choice),
                     Step::Delete(name) => {
                         let deleted = delete(&name);

@@ -28,6 +28,7 @@ const MAX_DEPTH: usize = 128;
 /// );
 /// ```
 #[derive(Debug, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum KdlFieldError {
     /// A quoted string has no closing quote.
     #[error("a quoted string is not closed")]

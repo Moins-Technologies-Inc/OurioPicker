@@ -69,6 +69,7 @@ pub struct SessionDetails {
 /// assert!(matches!(err, MetadataError::NoSessionInfo));
 /// ```
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum MetadataError {
     /// Neither `XDG_CACHE_HOME` nor `HOME` names an absolute directory.
     #[error("no cache directory is known")]

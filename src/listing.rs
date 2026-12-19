@@ -8,6 +8,8 @@
 //! and a session is reported only when all of this holds:
 //!
 //! - its line holds ` [Created `, and the name is the whole text before the last one;
+//! - its line ends with a line feed (measured: Zellij 0.46.1 ends every line with one, the
+//!   last line too, so text after the last line feed was cut short);
 //! - the line holds no control character (an escape sequence is not removed first: a name
 //!   with one in it is another name, and it is refused);
 //! - the line before it held ` [Created ` too (a line without it is the first part of a name
@@ -43,14 +45,23 @@ pub(crate) struct ListingLine<'a> {
 /// The sessions of a raw listing, in the order of their lines (rules: the module text).
 ///
 /// `raw` is what Zellij wrote, with nothing removed. It is split at line feeds only, so a
-/// carriage return stays on its line and makes that line name nothing.
+/// carriage return stays on its line and makes that line name nothing. Text after the last
+/// line feed is not a line: it was cut short, and it names nothing.
 pub(crate) fn read_listing(raw: &str) -> Vec<ListingLine<'_>> {
     let mut sessions = Vec::new();
     // How many lines carry each text before their last marker, trusted or not.
     let mut lines_with_name: HashMap<&str, usize> = HashMap::new();
     let mut after_a_line_without_marker = false;
 
-    for line in raw.split('\n') {
+    for piece in raw.split_inclusive('\n') {
+        let Some(line) = piece.strip_suffix('\n') else {
+            // Only the last piece can lack its line feed. A name on it still counts as
+            // listed once more, so the same name on a whole line is not trusted either.
+            if let Some((raw_name, _)) = piece.rsplit_once(CREATED_MARK) {
+                *lines_with_name.entry(raw_name).or_default() += 1;
+            }
+            continue;
+        };
         let Some((raw_name, rest)) = line.rsplit_once(CREATED_MARK) else {
             after_a_line_without_marker = true;
             continue;
@@ -148,7 +159,7 @@ mod tests {
             "a [Created 1s ago] [Created 2s ago] ",
             " [Created 9s ago] ",
         ] {
-            assert!(read(skipped).is_empty(), "{skipped:?}");
+            assert!(read(&format!("{skipped}\n")).is_empty(), "{skipped:?}");
         }
     }
 
@@ -163,7 +174,7 @@ mod tests {
             "notes old",
             "x [Created",
         ] {
-            assert!(read(skipped).is_empty(), "{skipped:?}");
+            assert!(read(&format!("{skipped}\n")).is_empty(), "{skipped:?}");
         }
     }
 
@@ -187,7 +198,7 @@ mod tests {
             "notes [Created 1s\x07 ago] ",
             "notes [Created 1s ago] \u{9b}",
         ] {
-            assert!(read(skipped).is_empty(), "{skipped:?}");
+            assert!(read(&format!("{skipped}\n")).is_empty(), "{skipped:?}");
         }
     }
 
@@ -204,9 +215,36 @@ mod tests {
     #[test]
     fn an_unclosed_age_gives_no_age_text() {
         assert_eq!(
-            read("work [Created 8s"),
+            read("work [Created 8s\n"),
             one("work", SessionState::Running, None)
         );
+    }
+
+    #[test]
+    fn a_last_line_without_a_line_feed_names_nothing() {
+        // Zellij 0.46.1 ends every line of the listing with a line feed, the last one too. A
+        // last line without one is text that was cut short, and so may its name be.
+        for cut in [
+            "work [Created 8s",
+            "work [Created 8s ago] ",
+            "work [Created 8s ago] (EXITED - attach to resurrect)",
+            "wo [Created 8s ago] (current)",
+        ] {
+            assert!(read(cut).is_empty(), "{cut:?}");
+            let after_a_whole_line = format!("live [Created 1s ago] \n{cut}");
+            assert_eq!(
+                read(&after_a_whole_line),
+                one("live", SessionState::Running, Some("1s")),
+                "{cut:?}"
+            );
+        }
+        // The line feed is what makes the line whole.
+        assert_eq!(
+            read("work [Created 8s ago] \n"),
+            one("work", SessionState::Running, Some("8s"))
+        );
+        // A name that a cut line carries too is on two lines: no row for it.
+        assert!(read("work [Created 9s ago] \nwork [Created 8s").is_empty());
     }
 
     #[test]

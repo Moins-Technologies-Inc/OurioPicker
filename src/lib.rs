@@ -12,6 +12,7 @@ pub mod name;
 pub mod picker;
 mod picker_actions;
 mod picker_view;
+pub mod recheck;
 pub mod restore;
 pub mod rows;
 pub mod sanitize;
@@ -36,6 +37,7 @@ pub use metadata::{
 };
 pub use name::{MAX_SESSION_NAME_LEN, NameError, SessionName};
 pub use picker::{Key, Mode, Picker, Step};
+pub use recheck::{AttachRefusal, RefusedAttach, check_listed, recheck_attach};
 pub use restore::{
     DeleteError, after_resurrect_command, delete_session, delete_session_command,
     needs_after_resurrect, run_choice_with, should_skip_picker_when_empty,
@@ -51,5 +53,5 @@ pub use sessions::{
 };
 pub use term::{
     TerminalError, TerminalGuard, install_panic_hook, is_interactive_tty, map_key_event,
-    no_color_enabled, restore_terminal, run_tui, run_tui_with,
+    no_color_enabled, restore_terminal, run_tui, run_tui_checked, run_tui_with,
 };

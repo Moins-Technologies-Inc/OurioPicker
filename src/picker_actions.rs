@@ -6,6 +6,7 @@
 use crate::launch::Choice;
 use crate::name::SessionName;
 use crate::picker::{Key, Mode, Picker, Step};
+use crate::recheck::RefusedAttach;
 use crate::rows::{MAX_VISIBLE_SESSIONS, SessionRow};
 use crate::sessions::SessionState;
 
@@ -131,6 +132,53 @@ impl Picker {
         }
         self.selected = self.selected.min(self.total_items().saturating_sub(1));
         self.notice = Some(NOTICE_DELETED);
+    }
+
+    /// Go on after a refused Enter (see [`recheck_attach`](crate::recheck_attach)): the list
+    /// becomes the rows of the new listing, the list error becomes its error, and a notice
+    /// says why nothing was opened.
+    ///
+    /// The highlight stays on the session it was on when that session is still shown;
+    /// otherwise it stays at its position, or moves up to the last entry.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_terminal_picker::{AttachRefusal, Picker, RefusedAttach, parse_session_rows};
+    ///
+    /// let rows = parse_session_rows("foo [Created 5s ago] \nfoobar [Created 9s ago] \n");
+    /// let mut picker = Picker::with_rows(rows, None);
+    /// picker.refuse_attach(RefusedAttach {
+    ///     refusal: AttachRefusal::Gone,
+    ///     rows: parse_session_rows("foobar [Created 9s ago] \n"),
+    ///     list_error: None,
+    /// });
+    /// assert_eq!(picker.sessions().len(), 1);
+    /// assert_eq!(picker.notice(), Some("That session is gone. The list was refreshed."));
+    /// assert_eq!(picker.render_lines(40, 10)[1], "> foobar [running] 9s");
+    /// ```
+    pub fn refuse_attach(&mut self, refused: RefusedAttach) {
+        let highlighted = match self.entry_at(self.selected) {
+            Entry::Session(index) => self.sessions.get(index).map(|s| s.name.clone()),
+            Entry::Older | Entry::NewSession | Entry::Shell => None,
+        };
+        let (sessions, details): (Vec<_>, Vec<_>) = refused
+            .rows
+            .into_iter()
+            .map(|row| (row.session, row.details))
+            .unzip();
+        self.sessions = sessions;
+        self.details = details;
+        self.list_error = refused.list_error;
+        self.mode = Mode::List;
+        let still_shown = highlighted.and_then(|name| {
+            let position = self.sessions.iter().position(|s| s.name == name)?;
+            (position < self.visible_sessions()).then_some(position)
+        });
+        self.selected = still_shown
+            .unwrap_or(self.selected)
+            .min(self.total_items().saturating_sub(1));
+        self.notice = Some(refused.refusal.notice());
     }
 
     /// Number of session rows in the list: all of them once "older" was used, else at most

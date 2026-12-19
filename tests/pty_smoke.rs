@@ -394,6 +394,7 @@ exit 42\n",
         recorded,
         vec![
             "attach",
+            "--create",
             "d580883b86d4",
             "options",
             "--on-force-close",
@@ -436,7 +437,9 @@ fn pty_zellij_spawn_failure_prints_notice_logs_warn_and_execs_shell() {
         ),
     );
     let zellij_path = dir.path().join("zellij");
-    // Succeeds on list-sessions, then revokes its own execute permission so spawn fails with EACCES.
+    let listed_once = dir.path().join("listed-once");
+    // Succeeds on list-sessions; on the second one (the check at Enter) it also revokes its
+    // own execute permission, so the spawn of the attach fails with EACCES.
     let _fake_zellij = write_exec(
         dir.path(),
         "zellij",
@@ -444,11 +447,13 @@ fn pty_zellij_spawn_failure_prints_notice_logs_warn_and_execs_shell() {
             "#!/bin/sh\n\
 if [ \"$1\" = \"list-sessions\" ]; then\n\
   printf 'work [Created 8s ago]\\n'\n\
-  /bin/chmod 000 '{}'\n\
+  if [ -e '{marker}' ]; then /bin/chmod 000 '{zellij}'; fi\n\
+  : > '{marker}'\n\
   exit 0\n\
 fi\n\
 exit 99\n",
-            zellij_path.display()
+            marker = listed_once.display(),
+            zellij = zellij_path.display()
         ),
     );
 
@@ -599,7 +604,14 @@ exit 0\n",
         .collect();
     assert_eq!(
         recorded2,
-        vec!["attach", "work", "options", "--on-force-close", "detach"]
+        vec![
+            "attach",
+            "--create",
+            "work",
+            "options",
+            "--on-force-close",
+            "detach"
+        ]
     );
 }
 

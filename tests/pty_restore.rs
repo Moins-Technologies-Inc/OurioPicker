@@ -142,7 +142,7 @@ fn assert_ok(out: &Output) {
 }
 
 const LIST: &str = "list-sessions --no-formatting";
-const ATTACH_WORK: &str = "attach work options --on-force-close detach";
+const ATTACH_WORK: &str = "attach --create work options --on-force-close detach";
 
 // ---- --after-resurrect -------------------------------------------------------------------
 
@@ -163,7 +163,7 @@ fn after_resurrect_starts_the_helper_for_an_exited_session_only() {
     assert_ok(&out);
     // Attach without --force-run-commands; the helper had started before the client ended and
     // was still running then.
-    assert_eq!(stage.calls(), [LIST, ATTACH_WORK]);
+    assert_eq!(stage.calls(), [LIST, LIST, ATTACH_WORK]);
     assert_eq!(
         lines_of(&stage.path("helper-started-at-attach")),
         ["started"],
@@ -191,7 +191,11 @@ fn after_resurrect_is_not_used_for_a_running_or_a_new_session() {
     assert_ok(&out);
     assert_eq!(
         running.calls(),
-        [LIST, "attach live options --on-force-close detach"]
+        [
+            LIST,
+            LIST,
+            "attach --create live options --on-force-close detach"
+        ]
     );
     assert!(!wait_for_file(&running.path("helper-argv"), 400));
 
@@ -228,7 +232,11 @@ fn a_missing_helper_is_ignored_and_logged_without_the_session_name() {
     assert_ok(&out);
     assert_eq!(
         stage.calls(),
-        [LIST, "attach zqxname options --on-force-close detach"]
+        [
+            LIST,
+            LIST,
+            "attach --create zqxname options --on-force-close detach"
+        ]
     );
     // Everything after the terminal was restored is log output and the fake programs' output.
     let text = screen(&out);
@@ -264,7 +272,7 @@ fn without_the_option_an_exited_session_is_attached_as_before() {
         ],
     );
     assert_ok(&out);
-    assert_eq!(stage.calls(), [LIST, ATTACH_WORK]);
+    assert_eq!(stage.calls(), [LIST, LIST, ATTACH_WORK]);
     assert!(!stage.path("helper-argv").exists());
 }
 
@@ -471,7 +479,10 @@ fn a_failing_delete_is_reported_and_the_picker_goes_on() {
     );
     assert_ok(&out);
     // The row is still there and still selected: Enter attaches to it.
-    assert_eq!(stage.calls(), [LIST, "delete-session work", ATTACH_WORK]);
+    assert_eq!(
+        stage.calls(),
+        [LIST, "delete-session work", LIST, ATTACH_WORK]
+    );
     let text = screen(&out);
     assert!(
         !text.contains("Session: deleted."),
@@ -544,7 +555,11 @@ fn the_picker_works_at_twenty_by_five() {
     assert_ok(&out);
     assert_eq!(
         stage.calls(),
-        [LIST, "attach t4-alpha options --on-force-close detach"]
+        [
+            LIST,
+            LIST,
+            "attach --create t4-alpha options --on-force-close detach"
+        ]
     );
 }
 

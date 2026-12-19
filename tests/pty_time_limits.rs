@@ -16,7 +16,7 @@ use tempfile::TempDir;
 
 const LISTING: &str = "work [Created 2h 4m ago] (EXITED - attach to resurrect)\n";
 const LIST: &str = "list-sessions --no-formatting";
-const ATTACH_WORK: &str = "attach work options --on-force-close detach";
+const ATTACH_WORK: &str = "attach --create work options --on-force-close detach";
 
 /// Which call of the fake `zellij` never returns on its own (it sleeps for 20 s).
 enum Hangs {
@@ -175,7 +175,10 @@ fn a_delete_that_hangs_ends_at_its_time_limit_and_the_picker_goes_on() {
     assert_ok(&out);
     assert!(started.elapsed() < Duration::from_secs(15));
     // The row is still there and the picker still reads keys: Enter attaches to it.
-    assert_eq!(stage.calls(), [LIST, "delete-session work", ATTACH_WORK]);
+    assert_eq!(
+        stage.calls(),
+        [LIST, "delete-session work", LIST, ATTACH_WORK]
+    );
     stage.assert_hung_call_was_ended();
     // The fake zellij ran as the attach client after the picker: the terminal was not raw.
     stage.assert_terminal_was_restored();

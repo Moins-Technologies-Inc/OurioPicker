@@ -12,11 +12,12 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::aot::{Generator, Shell};
 use ouro_terminal_picker::config::{kitty, rio};
 use ouro_terminal_picker::{
-    Choice, Picker, SessionName, SessionRow, TerminalError, TerminalKind, apply_plan,
+    Choice, Picker, SessionName, SessionRow, SessionState, TerminalError, TerminalKind, apply_plan,
     attach_details, delete_session, exec_shell, find_in_path, install_panic_hook,
     is_interactive_tty, list_sessions_output_with, listing_is_blank, load_session_details,
-    needs_after_resurrect, no_color_enabled, parse_session_rows, resolve_shell, restore_terminal,
-    run_choice_with, run_tui_with, should_bypass_picker, should_skip_picker_when_empty,
+    needs_after_resurrect, no_color_enabled, parse_session_rows, recheck_attach, resolve_shell,
+    restore_terminal, run_choice_with, run_tui_checked, should_bypass_picker,
+    should_skip_picker_when_empty,
 };
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
@@ -403,7 +404,15 @@ fn run_picker_mode(logs: Option<&LogSink>, options: &PickerOptions) -> Result<Ex
             Err(err) => Picker::new(Vec::new(), Some(err.to_string())),
         };
         let mut delete = |name: &SessionName| delete_session(&zellij_path, name).is_ok();
-        let choice = run_tui_with(&mut picker, &mut delete)?;
+        // Enter on a session row: the sessions are listed again, and the row is opened only
+        // when it is still there under exactly its name and in the state it shows.
+        let mut check = |name: &SessionName, shown: SessionState| {
+            recheck_attach(&zellij_path, name, shown).map_err(|mut refused| {
+                add_details(&mut refused.rows);
+                refused
+            })
+        };
+        let choice = run_tui_checked(&mut picker, &mut delete, &mut check)?;
         let state = match &choice {
             Choice::Attach(name) => picker.session_state(name),
             Choice::Create(_) | Choice::Shell => None,

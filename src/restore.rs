@@ -28,6 +28,7 @@ const DELETE_TIME_LIMIT: Duration = Duration::from_secs(5);
 /// assert!(err.to_string().contains("delete-session"));
 /// ```
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum DeleteError {
     /// The `zellij` executable could not be started.
     #[error("failed to start zellij: {source}")]
@@ -125,6 +126,11 @@ fn spawn_after_resurrect(program: &Path, session: &SessionName) -> Option<Child>
 /// is not waited for and its failure changes nothing; it is never started for
 /// [`Choice::Create`] or [`Choice::Shell`], whatever is passed, and never when its path is not
 /// an absolute one.
+///
+/// Nothing is checked here. The caller is to have made sure just before, with
+/// [`recheck_attach`](crate::recheck_attach), that the session of a [`Choice::Attach`] is
+/// still listed under exactly that name and, when `after_resurrect` is passed, still exited:
+/// the binary does that when Enter is pressed and comes here only when the check passed.
 ///
 /// # Examples
 ///

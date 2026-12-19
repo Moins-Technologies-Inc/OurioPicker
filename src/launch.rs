@@ -119,7 +119,7 @@ pub enum LaunchError {
 ///
 /// let cmd = zellij_command(&Choice::Attach(SessionName::new("work")?)).unwrap();
 /// let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
-/// assert_eq!(args, ["attach", "work", "options", "--on-force-close", "detach"]);
+/// assert_eq!(args, ["attach", "--create", "work", "options", "--on-force-close", "detach"]);
 /// assert!(zellij_command(&Choice::Shell).is_none());
 /// # Ok::<(), ouro_terminal_picker::NameError>(())
 /// ```
@@ -128,6 +128,16 @@ pub fn zellij_command(choice: &Choice) -> Option<Command> {
 }
 
 /// Build the `zellij` [`Command`] using an explicit `zellij_bin` path.
+///
+/// [`Choice::Attach`] and a named [`Choice::Create`] give the same command,
+/// `zellij attach --create <name> options --on-force-close detach`, because that is the form
+/// in which Zellij takes the name exactly. Measured with Zellij 0.46.1: `zellij attach <name>`
+/// without `--create` attaches to the one running session whose name *starts with* `<name>`
+/// when no running and no exited session is called `<name>`; with `--create` it attaches to
+/// the running session `<name>`, resurrects the exited session `<name>` (without
+/// `--force-run-commands`, which is never passed), and otherwise starts a new session
+/// `<name>`. A longer name is never touched. So an attach to a session that has ended since
+/// it was last listed starts a new session of that name instead of opening another one.
 ///
 /// # Examples
 ///
@@ -141,17 +151,7 @@ pub fn zellij_command(choice: &Choice) -> Option<Command> {
 pub fn zellij_command_with(zellij_bin: &Path, choice: &Choice) -> Option<Command> {
     let mut cmd = Command::new(zellij_bin);
     match choice {
-        Choice::Attach(name) => {
-            cmd.args([
-                "attach",
-                name.as_str(),
-                "options",
-                "--on-force-close",
-                "detach",
-            ]);
-            Some(cmd)
-        }
-        Choice::Create(Some(name)) => {
+        Choice::Attach(name) | Choice::Create(Some(name)) => {
             cmd.args([
                 "attach",
                 "--create",
@@ -473,7 +473,14 @@ mod tests {
         assert_eq!(cmd.get_program(), OsStr::new("zellij"));
         assert_eq!(
             args_of(&cmd),
-            vec!["attach", "work", "options", "--on-force-close", "detach"]
+            vec![
+                "attach",
+                "--create",
+                "work",
+                "options",
+                "--on-force-close",
+                "detach"
+            ]
         );
     }
 

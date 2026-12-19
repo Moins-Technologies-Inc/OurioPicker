@@ -9,7 +9,7 @@
 
 use std::io::{self, Read};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -83,39 +83,56 @@ pub(crate) fn output_within(cmd: &mut Command, limit: Duration) -> Result<Output
     let deadline = Instant::now() + limit;
     // Both streams are read on their own threads, so a child that writes more than a pipe
     // holds is never blocked. A thread ends when its stream is closed by every writer, when a
-    // read fails, or one byte past the cap.
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
+    // read fails, or one byte past the cap. Both report on one channel, so the first failure
+    // on either stream ends the child at once, whatever the other stream is doing.
+    let (sender, results) = mpsc::channel();
+    drain(Stream::Out, child.stdout.take(), sender.clone());
+    drain(Stream::Err, child.stderr.take(), sender);
 
-    let collect = |stream: &Receiver<Drained>| {
-        receive_until(stream, deadline).unwrap_or(Err(OutputError::TimedOut))
-    };
-    let collected = collect(&stdout).and_then(|out| collect(&stderr).map(|err| (out, err)));
-    let (stdout, stderr) = match collected {
-        Ok(streams) => streams,
-        Err(err) => {
-            end(&mut child);
-            return Err(err);
+    let (mut stdout, mut stderr) = (None, None);
+    while stdout.is_none() || stderr.is_none() {
+        match receive_until(&results, deadline) {
+            Some((Stream::Out, Ok(bytes))) => stdout = Some(bytes),
+            Some((Stream::Err, Ok(bytes))) => stderr = Some(bytes),
+            Some((_, Err(err))) => {
+                end(&mut child);
+                return Err(err);
+            }
+            None => {
+                end(&mut child);
+                return Err(OutputError::TimedOut);
+            }
         }
-    };
+    }
     let status = wait_until(&mut child, deadline)?;
     Ok(Output {
         status,
-        stdout,
-        stderr,
+        stdout: stdout.unwrap_or_default(),
+        stderr: stderr.unwrap_or_default(),
     })
+}
+
+/// Which output stream of the child a result is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    /// Standard output.
+    Out,
+    /// Standard error.
+    Err,
 }
 
 /// What reading one stream gave.
 type Drained = Result<Vec<u8>, OutputError>;
 
-/// Read `stream` to its end on a new thread; the result arrives on the returned channel.
-fn drain<R: Read + Send + 'static>(stream: Option<R>) -> Receiver<Drained> {
-    let (sender, receiver) = mpsc::channel();
+/// Read `stream` to its end on a new thread; the result is sent on `results`, marked `which`.
+fn drain<R: Read + Send + 'static>(
+    which: Stream,
+    stream: Option<R>,
+    results: Sender<(Stream, Drained)>,
+) {
     thread::spawn(move || {
-        let _ = sender.send(stream.map_or_else(|| Ok(Vec::new()), read_capped));
+        let _ = results.send((which, stream.map_or_else(|| Ok(Vec::new()), read_capped)));
     });
-    receiver
 }
 
 /// Everything `stream` holds, when that is at most [`MAX_OUTPUT_BYTES`] and every read worked.
@@ -132,10 +149,13 @@ fn read_capped(stream: impl Read) -> Drained {
     Ok(bytes)
 }
 
-/// What a [`drain`] thread read, when it finished before `deadline`.
-fn receive_until(receiver: &Receiver<Drained>, deadline: Instant) -> Option<Drained> {
+/// What a [`drain`] thread read, when one finished before `deadline`.
+fn receive_until(
+    results: &Receiver<(Stream, Drained)>,
+    deadline: Instant,
+) -> Option<(Stream, Drained)> {
     let left = deadline.saturating_duration_since(Instant::now());
-    receiver.recv_timeout(left).ok()
+    results.recv_timeout(left).ok()
 }
 
 /// Wait for `child` until `deadline`; past it, or when its state cannot be read, the child is
@@ -273,6 +293,30 @@ mod tests {
         assert_gone(&pid_file);
     }
 
+    #[test]
+    fn the_cap_ends_a_child_at_once_on_either_stream_while_the_other_stays_open() {
+        // Endless output on one stream by a child that goes on when its writes fail, so only
+        // being killed ends it; the child itself holds the other stream open, and silent.
+        for redirect in ["", " >&2"] {
+            let dir = TempDir::new().unwrap();
+            let pid_file = dir.path().join("pid");
+            let script = format!(
+                "echo $$ > '{}'; trap '' PIPE; \
+                 while :; do /usr/bin/head -c 65536 /dev/zero{redirect}; done",
+                pid_file.display()
+            );
+            let started = Instant::now();
+            let result = output_within(&mut sh(&script), Duration::from_secs(4));
+            let took = started.elapsed();
+            assert!(
+                matches!(result, Err(OutputError::TooLarge)),
+                "{redirect:?}: {result:?}"
+            );
+            assert!(took < Duration::from_secs(3), "{redirect:?}: {took:?}");
+            assert_gone(&pid_file);
+        }
+    }
+
     /// A stream whose first read works and whose second fails.
     struct Breaks(bool);
 
@@ -295,7 +339,10 @@ mod tests {
             matches!(&result, Err(OutputError::Read(err)) if err.kind() == io::ErrorKind::BrokenPipe),
             "{result:?}"
         );
-        let result = drain(Some(Breaks(false))).recv().unwrap();
+        let (sender, results) = mpsc::channel();
+        drain(Stream::Err, Some(Breaks(false)), sender);
+        let (which, result) = results.recv().unwrap();
+        assert_eq!(which, Stream::Err);
         assert!(matches!(result, Err(OutputError::Read(_))), "{result:?}");
         assert_eq!(read_capped(io::empty()).unwrap(), b"");
     }

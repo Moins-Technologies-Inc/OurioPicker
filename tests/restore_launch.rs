@@ -17,6 +17,16 @@ fn name(raw: &str) -> SessionName {
     SessionName::new(raw).unwrap()
 }
 
+/// What `zellij` is given to open the session `work`.
+const ATTACH_WORK: [&str; 6] = [
+    "attach",
+    "--create",
+    "work",
+    "options",
+    "--on-force-close",
+    "detach",
+];
+
 fn args_of(cmd: &std::process::Command) -> Vec<String> {
     cmd.get_args()
         .map(|a| a.to_string_lossy().into_owned())
@@ -104,7 +114,14 @@ fn attach_never_asks_zellij_to_run_the_saved_commands() {
             let args = args_of(&cmd);
             assert_eq!(
                 args,
-                ["attach", raw, "options", "--on-force-close", "detach"]
+                [
+                    "attach",
+                    "--create",
+                    raw,
+                    "options",
+                    "--on-force-close",
+                    "detach"
+                ]
             );
             assert!(
                 !args
@@ -121,10 +138,7 @@ fn the_launched_attach_has_no_force_flag_with_or_without_the_helper() {
     let fakes = Fakes::new(0);
     for hook in [None, Some(fakes.helper.as_path())] {
         assert_eq!(fakes.run(&Choice::Attach(name("work")), hook), 0);
-        assert_eq!(
-            lines_of(&fakes.path("zellij-argv")),
-            ["attach", "work", "options", "--on-force-close", "detach"]
-        );
+        assert_eq!(lines_of(&fakes.path("zellij-argv")), ATTACH_WORK);
     }
     assert!(wait_for_file(&fakes.path("helper-finished"), 5000));
 }
@@ -203,10 +217,7 @@ fn a_helper_that_fails_or_does_not_exist_changes_nothing() {
         failing.run(&Choice::Attach(name("work")), Some(&failing.helper)),
         0
     );
-    assert_eq!(
-        lines_of(&failing.path("zellij-argv")),
-        ["attach", "work", "options", "--on-force-close", "detach"]
-    );
+    assert_eq!(lines_of(&failing.path("zellij-argv")), ATTACH_WORK);
     assert!(wait_for_file(&failing.path("helper-finished"), 5000));
 
     let absent = Fakes::new(0);
@@ -216,10 +227,7 @@ fn a_helper_that_fails_or_does_not_exist_changes_nothing() {
         absent.dir.path().to_path_buf(),
     ] {
         assert_eq!(absent.run(&Choice::Attach(name("work")), Some(&missing)), 0);
-        assert_eq!(
-            lines_of(&absent.path("zellij-argv")),
-            ["attach", "work", "options", "--on-force-close", "detach"]
-        );
+        assert_eq!(lines_of(&absent.path("zellij-argv")), ATTACH_WORK);
     }
     assert!(!absent.path("helper-argv").exists());
 }
@@ -244,10 +252,7 @@ fn a_program_that_is_not_an_absolute_path_is_never_started() {
     assert!(relative.is_relative() && relative.is_file(), "{relative:?}");
 
     assert_eq!(fakes.run(&Choice::Attach(name("work")), Some(&relative)), 0);
-    assert_eq!(
-        lines_of(&fakes.path("zellij-argv")),
-        ["attach", "work", "options", "--on-force-close", "detach"]
-    );
+    assert_eq!(lines_of(&fakes.path("zellij-argv")), ATTACH_WORK);
     assert!(!wait_for_file(&fakes.path("helper-started"), 400));
     assert!(!fakes.path("helper-argv").exists());
 }

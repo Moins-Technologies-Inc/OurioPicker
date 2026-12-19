@@ -70,6 +70,7 @@ pub struct Session {
 /// assert!(err.to_string().contains("socket error"));
 /// ```
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum SessionListError {
     /// Failed to spawn the `zellij` executable.
     #[error("failed to start zellij: {source}")]
@@ -180,12 +181,18 @@ pub fn strip_ansi(input: &str) -> String {
 ///   not `notes`);
 /// - a line without ` [Created `, and the next line that has it (the two are one name with a
 ///   line break in it);
+/// - text after the last line feed (Zellij ends every line with one, so that text was cut
+///   short);
 /// - a name that more than one line carries: Zellij lists a session once, so neither line is
 ///   trusted.
 ///
 /// One limit remains. A session whose name itself holds a complete session line and then a
-/// line break prints complete lines that cannot be told from real ones; they are returned
-/// unless a real session has the same name.
+/// line break prints complete lines that cannot be told from real ones; a session is returned
+/// for each of them unless a real session has the same name. Such a session does not exist.
+/// What the picker does when one is opened or deleted is described with
+/// [`recheck_attach`](crate::recheck_attach) and
+/// [`zellij_command_with`](crate::zellij_command_with): no other session is opened or deleted
+/// in its place.
 ///
 /// # Examples
 ///
