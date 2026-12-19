@@ -85,7 +85,7 @@ fn exited_rows_without_a_readable_age_come_last_in_reverse_listing_order() {
     let listing = "\
 odd-old [Created a while ago] (EXITED - attach to resurrect)
 known [Created 9days ago] (EXITED - attach to resurrect)
-odd-new (EXITED - attach to resurrect)
+odd-new [Created just now] (EXITED - attach to resurrect)
 ";
     let rows = parse_session_rows(listing);
     assert_eq!(names(&rows), ["known", "odd-new", "odd-old"]);
@@ -100,11 +100,13 @@ fn rows_keep_the_name_rules_of_the_session_parser() {
     let listing = "\
 --evil [Created 1s ago]
 good [Created 4s ago]
+fine [Created 4s ago]
 good [Created 5s ago] (EXITED - attach to resurrect)
 No active zellij sessions found.
 ";
     let rows = parse_session_rows(listing);
-    assert_eq!(names(&rows), ["good"]);
+    // `--evil` is not a valid name, and `good` is on two lines, so neither line is trusted.
+    assert_eq!(names(&rows), ["fine"]);
     assert_eq!(rows[0].session.state, SessionState::Running);
     assert!(parse_session_rows("").is_empty());
 }
@@ -461,8 +463,17 @@ fn strings_from_zellij_never_reach_the_screen_with_control_characters() {
 
 #[test]
 fn the_age_text_of_a_listing_is_cleaned_before_it_is_kept() {
-    let listing = "work [Created some\x07 \x1b[1mtime ago] (EXITED - attach to resurrect)\n";
+    // Direction marks are not control characters, so the line still names its session; they
+    // are removed from the age text the row keeps.
+    let listing = "work [Created some\u{202e} \u{200b}time ago] (EXITED - attach to resurrect)\n";
     let rows = parse_session_rows(listing);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].details.age_text.as_deref(), Some("some time"));
+}
+
+#[test]
+fn a_line_with_a_control_character_in_its_age_text_gives_no_row() {
+    // The listing is read raw: a line that holds a control character is not trusted at all.
+    let listing = "work [Created some\x07 \x1b[1mtime ago] (EXITED - attach to resurrect)\n";
+    assert!(parse_session_rows(listing).is_empty());
 }

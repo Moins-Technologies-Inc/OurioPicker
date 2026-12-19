@@ -328,6 +328,31 @@ fn new_when_empty_still_asks_when_a_session_exists_or_the_listing_fails() {
     assert!(failing.path("shell-ran").exists());
 }
 
+#[test]
+fn new_when_empty_still_asks_when_every_listed_session_was_skipped() {
+    // Sessions exist, but none has a name the picker shows (a space; an escape sequence; a
+    // line break). That is not "no session": the picker comes up with its empty list.
+    for listing in [
+        "notes old [Created 9s ago] \n",
+        "no\x1b[0mtes [Created 9s ago] (EXITED - attach to resurrect)\n",
+        "x\nnotes [Created 9s ago] \n",
+    ] {
+        let stage = Stage::new(&Listing::Sessions(listing), 0);
+        let out = stage.run(
+            &["--new-when-empty"],
+            &[
+                Step::Expect("Zellij sessions"),
+                Step::Expect("New session"),
+                Step::Send(b"\x1b"),
+            ],
+        );
+        assert_ok(&out);
+        assert_eq!(stage.calls(), [LIST], "{listing:?}");
+        assert!(stage.path("shell-ran").exists(), "{listing:?}");
+        assert!(!screen(&out).contains("notes"), "{listing:?}");
+    }
+}
+
 // ---- delete ------------------------------------------------------------------------------
 
 #[test]

@@ -285,12 +285,29 @@ const OPEN_NONBLOCK: i32 = 0o4000;
 )))]
 const OPEN_NONBLOCK: i32 = 0;
 
-/// Open `path` for reading without waiting: a FIFO put in place of a session file would block
-/// a plain open until a writer appears. The flag changes nothing for a regular file.
+/// `O_NOFOLLOW` as Linux defines it: `0o400000` on x86_64 and `0o100000` on aarch64 (the two
+/// differ). On any other target the flag is left out; the check of the path before the open
+/// still refuses a symbolic link there.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const OPEN_NOFOLLOW: i32 = 0o400_000;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const OPEN_NOFOLLOW: i32 = 0o100_000;
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+const OPEN_NOFOLLOW: i32 = 0;
+
+/// Open `path` for reading without waiting and without following a symbolic link.
+///
+/// A FIFO put in place of a session file would block a plain open until a writer appears; the
+/// first flag changes nothing for a regular file. A symbolic link put in place of the file
+/// after the path was checked would be followed by a plain open; with the second flag the
+/// open fails instead. Only the last part of the path is covered by the flag.
 fn open_for_reading(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
-        .custom_flags(OPEN_NONBLOCK)
+        .custom_flags(OPEN_NONBLOCK | OPEN_NOFOLLOW)
         .open(path)
 }
 
@@ -380,6 +397,20 @@ mod tests {
                 .map_err(|err| err.kind())
         });
         assert_eq!(read, Some(Ok(None)), "the open blocked on the FIFO");
+    }
+
+    #[test]
+    fn the_open_does_not_follow_a_symbolic_link() {
+        // The path is checked before it is opened; a link put there in between must not be
+        // followed to whatever it points at.
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("elsewhere.kdl");
+        fs::write(&target, "name \"x\"\n").unwrap();
+        let link = dir.path().join("session-metadata.kdl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(open_for_reading(&target).is_ok());
+        assert!(open_for_reading(&link).is_err());
+        assert_eq!(read_small_file(&link), None);
     }
 
     #[test]

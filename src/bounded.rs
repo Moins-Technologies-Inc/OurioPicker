@@ -16,6 +16,11 @@ use std::time::{Duration, Instant};
 /// How often a child that has not ended yet is looked at again.
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
+/// The most a child may write to each of its two output streams and still get a result:
+/// 4 MiB. A session listing is a few kilobytes; the cap keeps a program that writes without
+/// end from filling memory until the time limit.
+pub(crate) const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
 /// Why a child gave no result.
 #[derive(Debug)]
 pub(crate) enum BoundedError {
@@ -23,6 +28,29 @@ pub(crate) enum BoundedError {
     Io(io::Error),
     /// The child had not ended when the time limit passed; it was killed and reaped.
     TimedOut,
+}
+
+/// Why a child whose output was captured gave no result. In every case the child was killed
+/// and reaped, and no part of its output is returned.
+#[derive(Debug)]
+pub(crate) enum OutputError {
+    /// The child could not be started, or its state could not be read.
+    Io(io::Error),
+    /// The child had not ended, or its output was still held open, when the time limit passed.
+    TimedOut,
+    /// One of its output streams could not be read to the end.
+    Read(io::Error),
+    /// One of its output streams held more than [`MAX_OUTPUT_BYTES`].
+    TooLarge,
+}
+
+impl From<BoundedError> for OutputError {
+    fn from(err: BoundedError) -> Self {
+        match err {
+            BoundedError::Io(source) => Self::Io(source),
+            BoundedError::TimedOut => Self::TimedOut,
+        }
+    }
 }
 
 /// Start `cmd` and wait for it to end, at most `limit`.
@@ -42,25 +70,33 @@ pub(crate) fn status_within(
 /// exit status and everything it wrote to standard output and standard error.
 ///
 /// A child that is still running when the limit passes, or whose output is still held open by
-/// another process then, is killed and reaped before this returns.
-pub(crate) fn output_within(cmd: &mut Command, limit: Duration) -> Result<Output, BoundedError> {
+/// another process then, is killed and reaped before this returns. So is a child one of whose
+/// streams cannot be read or holds more than [`MAX_OUTPUT_BYTES`]: a result is either whole or
+/// an error, never a part of the output.
+pub(crate) fn output_within(cmd: &mut Command, limit: Duration) -> Result<Output, OutputError> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(BoundedError::Io)?;
+        .map_err(OutputError::Io)?;
     let deadline = Instant::now() + limit;
     // Both streams are read on their own threads, so a child that writes more than a pipe
-    // holds is never blocked. A thread ends when its stream is closed by every writer.
+    // holds is never blocked. A thread ends when its stream is closed by every writer, when a
+    // read fails, or one byte past the cap.
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
 
-    let collected = receive_until(&stdout, deadline)
-        .and_then(|out| receive_until(&stderr, deadline).map(|err| (out, err)));
-    let Some((stdout, stderr)) = collected else {
-        end(&mut child);
-        return Err(BoundedError::TimedOut);
+    let collect = |stream: &Receiver<Drained>| {
+        receive_until(stream, deadline).unwrap_or(Err(OutputError::TimedOut))
+    };
+    let collected = collect(&stdout).and_then(|out| collect(&stderr).map(|err| (out, err)));
+    let (stdout, stderr) = match collected {
+        Ok(streams) => streams,
+        Err(err) => {
+            end(&mut child);
+            return Err(err);
+        }
     };
     let status = wait_until(&mut child, deadline)?;
     Ok(Output {
@@ -70,21 +106,34 @@ pub(crate) fn output_within(cmd: &mut Command, limit: Duration) -> Result<Output
     })
 }
 
-/// Read `stream` to its end on a new thread; the bytes arrive on the returned channel.
-fn drain<R: Read + Send + 'static>(stream: Option<R>) -> Receiver<Vec<u8>> {
+/// What reading one stream gave.
+type Drained = Result<Vec<u8>, OutputError>;
+
+/// Read `stream` to its end on a new thread; the result arrives on the returned channel.
+fn drain<R: Read + Send + 'static>(stream: Option<R>) -> Receiver<Drained> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(mut stream) = stream {
-            let _ = stream.read_to_end(&mut bytes);
-        }
-        let _ = sender.send(bytes);
+        let _ = sender.send(stream.map_or_else(|| Ok(Vec::new()), read_capped));
     });
     receiver
 }
 
+/// Everything `stream` holds, when that is at most [`MAX_OUTPUT_BYTES`] and every read worked.
+fn read_capped(stream: impl Read) -> Drained {
+    let cap = u64::try_from(MAX_OUTPUT_BYTES).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    stream
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(OutputError::Read)?;
+    if bytes.len() > MAX_OUTPUT_BYTES {
+        return Err(OutputError::TooLarge);
+    }
+    Ok(bytes)
+}
+
 /// What a [`drain`] thread read, when it finished before `deadline`.
-fn receive_until(receiver: &Receiver<Vec<u8>>, deadline: Instant) -> Option<Vec<u8>> {
+fn receive_until(receiver: &Receiver<Drained>, deadline: Instant) -> Option<Drained> {
     let left = deadline.saturating_duration_since(Instant::now());
     receiver.recv_timeout(left).ok()
 }
@@ -169,7 +218,7 @@ mod tests {
         let started = Instant::now();
         let result = output_within(&mut cmd, SHORT);
         let took = started.elapsed();
-        assert!(matches!(result, Err(BoundedError::TimedOut)), "{result:?}");
+        assert!(matches!(result, Err(OutputError::TimedOut)), "{result:?}");
         assert!(took >= SHORT && took < Duration::from_secs(5), "{took:?}");
         assert_gone(&pid_file);
 
@@ -189,8 +238,66 @@ mod tests {
         let started = Instant::now();
         let result = output_within(&mut sh("/usr/bin/sleep 4 & exit 0"), SHORT);
         let took = started.elapsed();
-        assert!(matches!(result, Err(BoundedError::TimedOut)), "{result:?}");
+        assert!(matches!(result, Err(OutputError::TimedOut)), "{result:?}");
         assert!(took < Duration::from_secs(3), "{took:?}");
+    }
+
+    #[test]
+    fn output_of_exactly_the_cap_is_returned_and_one_byte_more_is_an_error() {
+        let at_cap = format!("/usr/bin/head -c {MAX_OUTPUT_BYTES} /dev/zero");
+        let out = output_within(&mut sh(&at_cap), LONG).unwrap();
+        assert_eq!(out.stdout.len(), 4 * 1024 * 1024);
+
+        let over = MAX_OUTPUT_BYTES + 1;
+        for script in [
+            format!("/usr/bin/head -c {over} /dev/zero"),
+            format!("/usr/bin/head -c {over} /dev/zero >&2"),
+        ] {
+            let result = output_within(&mut sh(&script), LONG);
+            assert!(matches!(result, Err(OutputError::TooLarge)), "{script}");
+        }
+    }
+
+    #[test]
+    fn a_child_that_writes_without_end_is_killed_at_the_cap_not_at_the_time_limit() {
+        let dir = TempDir::new().unwrap();
+        let pid_file = dir.path().join("pid");
+        let script = format!(
+            "echo $$ > '{}'; exec /usr/bin/cat /dev/zero",
+            pid_file.display()
+        );
+        let started = Instant::now();
+        let result = output_within(&mut sh(&script), LONG);
+        assert!(matches!(result, Err(OutputError::TooLarge)), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_gone(&pid_file);
+    }
+
+    /// A stream whose first read works and whose second fails.
+    struct Breaks(bool);
+
+    impl Read for Breaks {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            }
+            buf.first_mut().map_or(Ok(0), |first| {
+                *first = b'x';
+                Ok(1)
+            })
+        }
+    }
+
+    #[test]
+    fn a_stream_that_cannot_be_read_is_an_error_and_not_a_shorter_output() {
+        let result = read_capped(Breaks(false));
+        assert!(
+            matches!(&result, Err(OutputError::Read(err)) if err.kind() == io::ErrorKind::BrokenPipe),
+            "{result:?}"
+        );
+        let result = drain(Some(Breaks(false))).recv().unwrap();
+        assert!(matches!(result, Err(OutputError::Read(_))), "{result:?}");
+        assert_eq!(read_capped(io::empty()).unwrap(), b"");
     }
 
     #[test]
@@ -203,11 +310,9 @@ mod tests {
     fn a_program_that_does_not_exist_is_an_io_error() {
         let dir = TempDir::new().unwrap();
         let missing = dir.path().join("no-such-program");
-        for result in [
-            status_within(&mut Command::new(&missing), LONG).map(|_| ()),
-            output_within(&mut Command::new(&missing), LONG).map(|_| ()),
-        ] {
-            assert!(matches!(result, Err(BoundedError::Io(_))), "{result:?}");
-        }
+        let status = status_within(&mut Command::new(&missing), LONG);
+        assert!(matches!(status, Err(BoundedError::Io(_))), "{status:?}");
+        let output = output_within(&mut Command::new(&missing), LONG);
+        assert!(matches!(output, Err(OutputError::Io(_))), "{output:?}");
     }
 }

@@ -29,6 +29,7 @@ pub use launch::{
     parse_passwd_shell, resolve_shell, resolve_shell_with, resolve_shell_with_exe, run_choice,
     should_bypass_picker, zellij_command, zellij_command_with,
 };
+pub use listing::listing_is_blank;
 pub use metadata::{
     MetadataError, SessionDetails, load_session_details, read_session_details, session_info_dir,
     zellij_cache_dir,

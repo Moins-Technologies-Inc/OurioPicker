@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 
 use crate::age::Age;
-use crate::listing::{ListingLine, parse_listing_line};
+use crate::listing::read_listing;
 use crate::metadata::SessionDetails;
 use crate::name::SessionName;
 use crate::sanitize::strip_controls;
-use crate::sessions::{Session, SessionState, parse_sessions, strip_ansi};
+use crate::sessions::{Session, SessionState};
 use crate::width::{display_width, head_within, tail_within};
 
 /// The picker shows at most this many session rows; the rest is behind the "older" entry.
@@ -74,10 +74,15 @@ pub struct SessionRow {
 
 /// Parse the output of `zellij list-sessions --no-formatting` into ordered rows with ages.
 ///
-/// Names and states follow [`parse_sessions`]. Order: running and current sessions first, in
-/// Zellij's order; then exited sessions, newest first (smallest age). Zellij lists oldest first
-/// and mixes running and exited sessions, so the exited ones are sorted here by their age; those
-/// whose age cannot be parsed come last, in reverse listing order.
+/// Which lines give a row, and under which name, is decided by the reader that
+/// [`parse_sessions`](crate::parse_sessions) uses too (its rules are listed there): the
+/// listing is read as Zellij wrote it, and a line that holds a control character, follows a
+/// line without ` [Created `, or shares its name with another line gives no row.
+///
+/// Order: running and current sessions first, in Zellij's order; then exited sessions, newest
+/// first (smallest age). Zellij lists oldest first and mixes running and exited sessions, so
+/// the exited ones are sorted here by their age; those whose age cannot be parsed come last,
+/// in reverse listing order.
 ///
 /// # Examples
 ///
@@ -92,14 +97,19 @@ pub struct SessionRow {
 /// let names: Vec<&str> = rows.iter().map(|r| r.session.name.as_str()).collect();
 /// assert_eq!(names, ["live", "recent", "old"]);
 /// assert_eq!(rows[0].details.age, Some(Age::from_secs(8)));
+///
+/// // A session called `x<line feed>notes` is neither `x` nor `notes`.
+/// assert!(parse_session_rows("x\nnotes [Created 8s ago]\n").is_empty());
 /// ```
 pub fn parse_session_rows(listing: &str) -> Vec<SessionRow> {
-    let mut ages = listing_ages(listing);
-    let (mut running, mut exited): (Vec<SessionRow>, Vec<SessionRow>) = parse_sessions(listing)
+    let (mut running, mut exited): (Vec<SessionRow>, Vec<SessionRow>) = read_listing(listing)
         .into_iter()
-        .map(|session| {
-            let details = ages.remove(&session.name).unwrap_or_default();
-            SessionRow { session, details }
+        .map(|line| SessionRow {
+            details: age_details(line.age_text),
+            session: Session {
+                name: line.name,
+                state: line.state,
+            },
         })
         .partition(|row| row.session.state != SessionState::Exited);
     exited.reverse();
@@ -108,33 +118,21 @@ pub fn parse_session_rows(listing: &str) -> Vec<SessionRow> {
     running
 }
 
-/// The age of each session of a listing, by name; only the first line of a name counts, and a
-/// line whose name is not a valid session name counts for no session (see [`parse_sessions`]).
-fn listing_ages(listing: &str) -> HashMap<SessionName, RowDetails> {
-    let mut ages = HashMap::new();
-    for raw_line in listing.lines() {
-        let clean = strip_ansi(raw_line);
-        let Some(ListingLine { name, age_text, .. }) = parse_listing_line(&clean) else {
-            continue;
-        };
-        if ages.contains_key(&name) {
-            continue;
-        }
-        let details = match age_text.map(|text| (text, Age::parse_zellij(text))) {
-            Some((_, Some(age))) => RowDetails {
-                age: Some(age),
-                ..RowDetails::default()
-            },
-            Some((text, None)) => RowDetails {
-                age_text: Some(strip_controls(text).chars().take(MAX_AGE_TEXT).collect())
-                    .filter(|kept: &String| !kept.is_empty()),
-                ..RowDetails::default()
-            },
-            None => RowDetails::default(),
-        };
-        ages.insert(name, details);
+/// What a row keeps of the age text of its line: the parsed age, or the text itself, cleaned
+/// and shortened, when it is not a duration Zellij prints.
+fn age_details(age_text: Option<&str>) -> RowDetails {
+    match age_text.map(|text| (text, Age::parse_zellij(text))) {
+        Some((_, Some(age))) => RowDetails {
+            age: Some(age),
+            ..RowDetails::default()
+        },
+        Some((text, None)) => RowDetails {
+            age_text: Some(strip_controls(text).chars().take(MAX_AGE_TEXT).collect())
+                .filter(|kept: &String| !kept.is_empty()),
+            ..RowDetails::default()
+        },
+        None => RowDetails::default(),
     }
-    ages
 }
 
 /// Add tab count and directory from Zellij's saved files to the rows they belong to.

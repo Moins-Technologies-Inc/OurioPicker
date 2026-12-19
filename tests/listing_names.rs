@@ -99,53 +99,38 @@ notes [Created 7s ago]
 }
 
 #[test]
-fn the_first_line_of_a_name_gives_both_its_state_and_its_age() {
-    let listing = "\
+fn a_name_on_two_lines_gives_no_row_whatever_the_lines_say() {
+    // Zellij lists a session once. Two lines with one name come from a crafted name, and
+    // "the first one counts" would let that name choose the state and age of the row.
+    for listing in [
+        "\
 good [Created 4s ago] 
 good [Created 5s ago] (EXITED - attach to resurrect)
-";
-    assert_eq!(
-        row_summary(&parse_session_rows(listing)),
-        [("good", SessionState::Running, Some(Age::from_secs(4)))]
-    );
-    let listing = "\
+",
+        "\
 good [Created 3h ago] (EXITED - attach to resurrect)
 good [Created 5s ago] (EXITED - attach to resurrect)
-";
-    assert_eq!(
-        row_summary(&parse_session_rows(listing)),
-        [("good", SessionState::Exited, Some(Age::from_secs(3 * 3600)))]
-    );
+",
+    ] {
+        assert!(parse_session_rows(listing).is_empty(), "{listing:?}");
+        assert!(parse_sessions(listing).is_empty(), "{listing:?}");
+    }
 }
 
 #[test]
-fn a_line_without_the_created_marker_is_a_name_and_at_most_a_state() {
-    // Zellij 0.46.1 always prints `[Created ... ago]`. A line without it is read as the name
-    // alone, followed by nothing or by one of the two state texts; anything else is skipped.
-    let listing = "\
-plain
-odd (EXITED - attach to resurrect)
-cur (current)
-notes old
-notes old (EXITED - attach to resurrect)
-notes (unknown state)
-";
-    assert_eq!(
-        row_summary(&parse_session_rows(listing)),
-        [
-            ("plain", SessionState::Running, None),
-            ("cur", SessionState::Current, None),
-            ("odd", SessionState::Exited, None),
-        ]
-    );
-    assert_eq!(
-        session_summary(&parse_sessions(listing)),
-        [
-            ("plain", SessionState::Running),
-            ("cur", SessionState::Current),
-            ("odd", SessionState::Exited),
-        ]
-    );
+fn a_line_without_the_created_marker_names_no_session() {
+    // Zellij 0.46.1 always prints `[Created ... ago]`. A line without it is not a whole
+    // session line (it is the first part of a name with a line break), so it names nothing.
+    for listing in [
+        "plain\n",
+        "odd (EXITED - attach to resurrect)\n",
+        "cur (current)\n",
+        "notes old\n",
+        "notes (unknown state)\n",
+    ] {
+        assert!(parse_session_rows(listing).is_empty(), "{listing:?}");
+        assert!(parse_sessions(listing).is_empty(), "{listing:?}");
+    }
 }
 
 #[test]

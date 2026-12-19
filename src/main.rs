@@ -14,9 +14,9 @@ use ouro_terminal_picker::config::{kitty, rio};
 use ouro_terminal_picker::{
     Choice, Picker, SessionName, SessionRow, TerminalError, TerminalKind, apply_plan,
     attach_details, delete_session, exec_shell, find_in_path, install_panic_hook,
-    is_interactive_tty, list_sessions_output_with, load_session_details, needs_after_resurrect,
-    no_color_enabled, parse_session_rows, resolve_shell, restore_terminal, run_choice_with,
-    run_tui_with, should_bypass_picker, should_skip_picker_when_empty,
+    is_interactive_tty, list_sessions_output_with, listing_is_blank, load_session_details,
+    needs_after_resurrect, no_color_enabled, parse_session_rows, resolve_shell, restore_terminal,
+    run_choice_with, run_tui_with, should_bypass_picker, should_skip_picker_when_empty,
 };
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
@@ -384,11 +384,18 @@ fn run_picker_mode(logs: Option<&LogSink>, options: &PickerOptions) -> Result<Ex
     buffer_logs(logs);
     // `None`: nothing was picked because no session exists and `--new-when-empty` was given.
     let choice_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let rows = list_sessions_output_with(&zellij_path).map(|l| parse_session_rows(&l));
-        if should_skip_picker_when_empty(options.new_when_empty, rows.as_ref().ok().map(Vec::len)) {
+        let listing = list_sessions_output_with(&zellij_path);
+        // "No session" is a blank listing, not a listing without rows: a session whose line
+        // gives no row (a name the picker does not accept) still exists. Counted here: 0 for
+        // a blank listing, 1 for any other.
+        let listed = listing
+            .as_ref()
+            .ok()
+            .map(|text| usize::from(!listing_is_blank(text)));
+        if should_skip_picker_when_empty(options.new_when_empty, listed) {
             return Ok(None);
         }
-        let mut picker = match rows {
+        let mut picker = match listing.map(|text| parse_session_rows(&text)) {
             Ok(mut rows) => {
                 add_details(&mut rows);
                 Picker::with_rows(rows, None)

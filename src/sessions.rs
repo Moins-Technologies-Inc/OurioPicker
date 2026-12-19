@@ -1,14 +1,13 @@
 //! Listing and parsing Zellij sessions.
 
-use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-use crate::bounded::{BoundedError, output_within};
-use crate::listing::{ListingLine, parse_listing_line};
+use crate::bounded::{MAX_OUTPUT_BYTES, OutputError, output_within};
+use crate::listing::{ListingLine, read_listing};
 use crate::name::SessionName;
 
 const NO_SESSIONS_MARKER: &str = "No active zellij sessions found.";
@@ -100,6 +99,20 @@ pub enum SessionListError {
         /// The time limit that passed.
         limit: Duration,
     },
+    /// The output of `zellij list-sessions` could not be read to its end; none of it is used.
+    #[error("the output of zellij list-sessions could not be read: {source}")]
+    ReadFailed {
+        /// Underlying OS error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// `zellij list-sessions` wrote more than the picker accepts; it was ended and none of
+    /// its output is used.
+    #[error("zellij list-sessions wrote more than {limit_bytes} bytes")]
+    OutputTooLarge {
+        /// The most one output stream may hold, in bytes.
+        limit_bytes: usize,
+    },
 }
 
 /// Remove ANSI CSI and OSC escape sequences from `input`.
@@ -157,10 +170,22 @@ pub fn strip_ansi(input: &str) -> String {
 /// Running and current sessions are returned before exited sessions, preserving
 /// Zellij's relative order within each group.
 ///
-/// The name of a session is the whole text before the ` [Created ` that Zellij appends to it,
-/// never the first word of the line. Zellij accepts names that [`SessionName`] refuses (a name
-/// with a space, for example): the line of such a session is skipped, so it is not listed and
-/// can never be taken for another session. Of two lines with one name the first counts.
+/// `output` is read as Zellij wrote it; nothing is removed from it first. The name of a
+/// session is the whole text before the last ` [Created ` of its line, never the first word of
+/// the line, and nothing is trimmed from it. Zellij accepts names that [`SessionName`] refuses
+/// (a space, an escape sequence, a line break). No session is returned for:
+///
+/// - a line whose name is not a valid [`SessionName`];
+/// - a line that holds a control character, an escape sequence included (`no<ESC>[0mtes` is
+///   not `notes`);
+/// - a line without ` [Created `, and the next line that has it (the two are one name with a
+///   line break in it);
+/// - a name that more than one line carries: Zellij lists a session once, so neither line is
+///   trusted.
+///
+/// One limit remains. A session whose name itself holds a complete session line and then a
+/// line break prints complete lines that cannot be told from real ones; they are returned
+/// unless a real session has the same name.
 ///
 /// # Examples
 ///
@@ -186,26 +211,16 @@ pub fn strip_ansi(input: &str) -> String {
 /// let sessions = parse_sessions(raw);
 /// assert_eq!(sessions.len(), 1);
 /// assert_eq!(sessions[0].state, SessionState::Running);
+///
+/// // Neither is a name with an escape sequence or a line break in it.
+/// assert!(parse_sessions("no\x1b[0mtes [Created 9s ago]\n").is_empty());
+/// assert!(parse_sessions("x\nnotes [Created 9s ago]\n").is_empty());
 /// ```
 pub fn parse_sessions(output: &str) -> Vec<Session> {
     let mut running = Vec::new();
     let mut exited = Vec::new();
-    let mut seen = HashSet::new();
 
-    for raw_line in output.lines() {
-        let clean = strip_ansi(raw_line);
-        let line = clean.trim();
-        if line.is_empty() || line.eq_ignore_ascii_case(NO_SESSIONS_MARKER) {
-            continue;
-        }
-
-        let Some(ListingLine { name, state, .. }) = parse_listing_line(&clean) else {
-            continue;
-        };
-        if !seen.insert(name.clone()) {
-            continue;
-        }
-
+    for ListingLine { name, state, .. } in read_listing(output) {
         let session = Session { name, state };
         if state == SessionState::Exited {
             exited.push(session);
@@ -249,12 +264,17 @@ pub fn list_sessions_with(zellij_bin: &Path) -> Result<Vec<Session>, SessionList
     list_sessions_output_with(zellij_bin).map(|listing| parse_sessions(&listing))
 }
 
-/// Run `zellij list-sessions --no-formatting` and return its output without escape sequences,
-/// for [`parse_sessions`] or [`parse_session_rows`](crate::parse_session_rows). No session at
-/// all gives an empty text.
+/// Run `zellij list-sessions --no-formatting` and return what it wrote to standard output,
+/// with nothing removed, for [`parse_sessions`] or
+/// [`parse_session_rows`](crate::parse_session_rows). No session at all gives an empty text.
+///
+/// The output is not cleaned of escape sequences: a session name may hold one, and removing
+/// it would turn that name into another. The parsers refuse such a line instead. Text from
+/// this function must not be shown as it is.
 ///
 /// The call has a time limit of 5 s. A `zellij` that has not ended by then is killed and the
 /// result is [`SessionListError::TimedOut`], so a Zellij that hangs cannot hang the caller.
+/// Output of more than 4 MiB is refused whole ([`SessionListError::OutputTooLarge`]).
 ///
 /// # Examples
 ///
@@ -281,22 +301,31 @@ pub(crate) fn list_sessions_output_within(
     let mut cmd = Command::new(zellij_bin);
     cmd.args(["list-sessions", "--no-formatting"]);
     let output = output_within(&mut cmd, limit).map_err(|err| match err {
-        BoundedError::Io(source) => SessionListError::SpawnFailed { source },
-        BoundedError::TimedOut => {
+        OutputError::Io(source) => SessionListError::SpawnFailed { source },
+        OutputError::TimedOut => {
             let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
             tracing::warn!(limit_ms, "session listing timed out; zellij was ended");
             SessionListError::TimedOut { limit }
         }
+        OutputError::Read(source) => {
+            tracing::warn!(kind = ?source.kind(), "session listing could not be read");
+            SessionListError::ReadFailed { source }
+        }
+        OutputError::TooLarge => {
+            let limit_bytes = MAX_OUTPUT_BYTES;
+            tracing::warn!(limit_bytes, "session listing too large; zellij was ended");
+            SessionListError::OutputTooLarge { limit_bytes }
+        }
     })?;
 
+    // The names are read from `stdout` as it is. Escape sequences are removed only from the
+    // copies used to recognise "no sessions" and to describe a failure.
     let stdout = String::from_utf8(output.stdout)
         .map_err(|source| SessionListError::InvalidUtf8 { source })?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    let clean_stdout = strip_ansi(&stdout);
-    let clean_stderr = strip_ansi(&stderr);
 
     if !output.status.success() {
+        let clean_stdout = strip_ansi(&stdout);
+        let clean_stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
         let no_sessions_in_stderr = clean_stderr.trim().eq_ignore_ascii_case(NO_SESSIONS_MARKER);
         let no_sessions_in_stdout = clean_stdout.trim().eq_ignore_ascii_case(NO_SESSIONS_MARKER);
         if (no_sessions_in_stderr && clean_stdout.trim().is_empty()) || no_sessions_in_stdout {
@@ -325,10 +354,16 @@ pub(crate) fn list_sessions_output_within(
         });
     }
 
-    let count = parse_sessions(&clean_stdout).len();
+    // A successful listing that says only "no sessions" is no session: the text cannot be a
+    // session line, which always holds ` [Created `.
+    if stdout.trim().eq_ignore_ascii_case(NO_SESSIONS_MARKER) {
+        return Ok(String::new());
+    }
+
+    let count = parse_sessions(&stdout).len();
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     tracing::debug!(count, duration_ms, "sessions listed");
-    Ok(clean_stdout)
+    Ok(stdout)
 }
 
 #[cfg(test)]
@@ -414,29 +449,64 @@ beta [Created 5m ago]
     }
 
     #[test]
-    fn strips_ansi_csi_and_osc_defensively() {
-        let raw = "\x1b[32;1mwork\x1b[0m \x1b[2m[Created 8s ago]\x1b[0m\n\x1b]0;title\x07old [Created 1d ago] (EXITED - attach to resurrect)\n";
+    fn escape_sequences_are_not_removed_before_the_names_are_read() {
+        // With formatting on a line, the text before the marker is not the session's name
+        // alone, and removing the sequences could turn one name into another. Such a line
+        // names nothing: no row, never a wrong one.
+        let raw = "\x1b[32;1mwork\x1b[0m \x1b[2m[Created 8s ago]\x1b[0m\n\x1b]0;title\x07old [Created 1d ago] (EXITED - attach to resurrect)\nplain [Created 2s ago] \n";
         let sessions = parse_sessions(raw);
-        assert_eq!(sessions.len(), 2);
-        assert_eq!(sessions[0].name.as_str(), "work");
-        assert_eq!(sessions[0].state, SessionState::Running);
-        assert_eq!(sessions[1].name.as_str(), "old");
-        assert_eq!(sessions[1].state, SessionState::Exited);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].name.as_str(), "plain");
+        assert_eq!(strip_ansi("no\x1b[0mtes"), "notes");
+        assert!(parse_sessions("no\x1b[0mtes [Created 8s ago] \n").is_empty());
     }
 
     #[test]
-    fn skips_invalid_names_and_deduplicates() {
+    fn skips_invalid_names_and_names_listed_twice() {
         let raw = "\
 --evil [Created 1s ago]
 .hidden [Created 2s ago]
 bad;name [Created 3s ago]
 good [Created 4s ago]
+fine [Created 4s ago]
 good [Created 5s ago] (EXITED - attach to resurrect)
 ";
         let sessions = parse_sessions(raw);
         assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].name.as_str(), "good");
+        assert_eq!(sessions[0].name.as_str(), "fine");
         assert_eq!(sessions[0].state, SessionState::Running);
+    }
+
+    #[test]
+    fn a_successful_listing_that_only_says_no_sessions_is_an_empty_text() {
+        let dir = TempDir::new().unwrap();
+        let fake = write_script(
+            &dir,
+            "zellij",
+            "#!/bin/sh\necho 'No active zellij sessions found.'\nexit 0\n",
+        );
+        assert_eq!(list_sessions_output_with(&fake).unwrap(), "");
+    }
+
+    #[test]
+    fn a_listing_over_the_size_cap_is_refused_whole() {
+        let dir = TempDir::new().unwrap();
+        let fake = write_script(
+            &dir,
+            "zellij",
+            "#!/bin/sh\necho 'work [Created 1s ago] '\n/usr/bin/head -c 4194304 /dev/zero\nexit 0\n",
+        );
+        let err = list_sessions_with(&fake).expect_err("too much output must be an error");
+        assert!(matches!(
+            err,
+            SessionListError::OutputTooLarge {
+                limit_bytes: 4_194_304
+            }
+        ));
+        assert_eq!(
+            err.to_string(),
+            "zellij list-sessions wrote more than 4194304 bytes"
+        );
     }
 
     #[test]
@@ -463,6 +533,24 @@ good [Created 5s ago] (EXITED - attach to resurrect)
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0].name.as_str(), "d580883b86d4");
         assert_eq!(sessions[1].name.as_str(), "work");
+    }
+
+    #[test]
+    fn the_listing_is_returned_as_zellij_wrote_it_escape_sequences_included() {
+        let dir = TempDir::new().unwrap();
+        let fake = write_script(
+            &dir,
+            "zellij",
+            "#!/bin/sh\nprintf 'no\\033[0mtes [Created 9s ago] \\nwork [Created 1s ago] \\n'\nexit 0\n",
+        );
+        let listing = list_sessions_output_with(&fake).unwrap();
+        assert_eq!(
+            listing,
+            "no\x1b[0mtes [Created 9s ago] \nwork [Created 1s ago] \n"
+        );
+        let sessions = list_sessions_with(&fake).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].name.as_str(), "work");
     }
 
     #[test]
