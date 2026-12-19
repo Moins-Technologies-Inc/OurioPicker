@@ -15,6 +15,7 @@ use crossterm::{execute, queue};
 use thiserror::Error;
 
 use crate::launch::Choice;
+use crate::name::SessionName;
 use crate::picker::{Key, Picker, Step};
 
 static PANIC_HOOK_ONCE: Once = Once::new();
@@ -77,6 +78,7 @@ pub fn map_key_event(event: KeyEvent) -> Option<Key> {
         KeyCode::Enter => Some(Key::Enter),
         KeyCode::Esc => Some(Key::Esc),
         KeyCode::Backspace => Some(Key::Backspace),
+        KeyCode::Delete => Some(Key::Delete),
         KeyCode::Char(ch) => Some(Key::Char(ch)),
         _ => None,
     }
@@ -228,6 +230,8 @@ fn draw(picker: &Picker, no_color: bool) -> Result<(), TerminalError> {
 
 /// Run the interactive alternate-screen TUI for `picker`, restoring the terminal on every exit.
 ///
+/// A confirmed delete is refused (nothing is deleted); use [`run_tui_with`] to delete sessions.
+///
 /// # Examples
 ///
 /// ```no_run
@@ -239,6 +243,29 @@ fn draw(picker: &Picker, no_color: bool) -> Result<(), TerminalError> {
 /// # Ok::<(), ouro_terminal_picker::TerminalError>(())
 /// ```
 pub fn run_tui(picker: &mut Picker) -> Result<Choice, TerminalError> {
+    run_tui_with(picker, &mut |_| false)
+}
+
+/// Run the TUI like [`run_tui`], calling `delete` when the user confirmed the deletion of an
+/// exited session. `delete` returns whether the session is gone; the picker then drops the row
+/// or says that it could not be deleted, and goes on.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::path::Path;
+/// use ouro_terminal_picker::{Picker, SessionName, delete_session, run_tui_with};
+///
+/// let mut picker = Picker::new(Vec::new(), None);
+/// let mut delete = |name: &SessionName| delete_session(Path::new("zellij"), name).is_ok();
+/// let choice = run_tui_with(&mut picker, &mut delete)?;
+/// println!("selected kind: {}", choice.kind());
+/// # Ok::<(), ouro_terminal_picker::TerminalError>(())
+/// ```
+pub fn run_tui_with(
+    picker: &mut Picker,
+    delete: &mut dyn FnMut(&SessionName) -> bool,
+) -> Result<Choice, TerminalError> {
     let _guard = TerminalGuard::enter()?;
     let no_color = no_color_enabled();
 
@@ -246,10 +273,16 @@ pub fn run_tui(picker: &mut Picker) -> Result<Choice, TerminalError> {
         draw(picker, no_color)?;
         match event::read().map_err(|source| TerminalError::Io { source })? {
             Event::Key(key_event) => {
-                if let Some(key) = map_key_event(key_event)
-                    && let Step::Done(choice) = picker.handle(key)
-                {
-                    return Ok(choice);
+                let Some(key) = map_key_event(key_event) else {
+                    continue;
+                };
+                match picker.handle(key) {
+                    Step::Done(choice) => return Ok(choice),
+                    Step::Delete(name) => {
+                        let deleted = delete(&name);
+                        picker.finish_delete(&name, deleted);
+                    }
+                    Step::Continue => {}
                 }
             }
             Event::Resize(_, _) => {}

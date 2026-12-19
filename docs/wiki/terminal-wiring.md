@@ -45,3 +45,7 @@ args = []
 
 - **Foreign `[shell]` protection:** if `[shell]` already exists with a different program or non-empty args, `install --terminal rio` refuses unless `--force` is passed. With `--force`, the previous file bytes are saved atomically next to `config.toml` as `config.toml.ouro-terminal-picker.bak.<unix-timestamp>` with mode `0600` before updating `[shell]` in place.
 - **Uninstall:** `uninstall --terminal rio` removes `[shell]` only if `program` still equals the current binary path and `args` is empty (or absent); manually edited `[shell]` tables are left untouched.
+
+## Picker options (from 0.2.0)
+
+`install` wires the binary without options, and `print-config` prints that same wiring; both are unchanged. The options `--after-resurrect <PROGRAM>` and `--new-when-empty` (see the README) are for a caller that starts the picker itself: Ourio's stack mode passes `--after-resurrect <its helper> --new-when-empty`. A hand-made Rio/Ourio wiring can pass them through `args` (for example `args = ["--new-when-empty"]`); `uninstall --terminal rio` then leaves that table alone, because it removes only a `[shell]` table with empty `args`.

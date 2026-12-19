@@ -12,9 +12,11 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::aot::{Generator, Shell};
 use ouro_terminal_picker::config::{kitty, rio};
 use ouro_terminal_picker::{
-    Choice, Picker, TerminalKind, apply_plan, exec_shell, find_in_path, install_panic_hook,
-    is_interactive_tty, list_sessions_with, no_color_enabled, resolve_shell, restore_terminal,
-    run_choice, run_tui, should_bypass_picker,
+    Choice, Picker, SessionName, SessionRow, TerminalError, TerminalKind, apply_plan,
+    attach_details, delete_session, exec_shell, find_in_path, install_panic_hook,
+    is_interactive_tty, list_sessions_output_with, load_session_details, needs_after_resurrect,
+    no_color_enabled, parse_session_rows, resolve_shell, restore_terminal, run_choice_with,
+    run_tui_with, should_bypass_picker, should_skip_picker_when_empty,
 };
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
@@ -25,11 +27,31 @@ const LOG_ENV_VAR: &str = "OURO_TERMINAL_PICKER_LOG";
 #[command(
     name = "ouro-terminal-picker",
     version,
-    about = "In-terminal Zellij session picker and terminal configuration helper"
+    about = "In-terminal Zellij session picker and terminal configuration helper",
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
+    #[command(flatten)]
+    picker: PickerOptions,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+/// Options of the picker itself (no subcommand).
+#[derive(Debug, clap::Args)]
+struct PickerOptions {
+    /// Start `<PROGRAM> start-held --session <name>` just before attaching to an exited session.
+    ///
+    /// The program is started for an exited (resurrected) session only, with the session name as
+    /// one argument and null standard streams. It is not waited for, and its failure is ignored.
+    #[arg(long, value_name = "PROGRAM")]
+    after_resurrect: Option<PathBuf>,
+    /// Start a new session without showing the picker when no session exists.
+    ///
+    /// Applies when Zellij lists no running and no exited session. If the list cannot be read
+    /// the picker is shown.
+    #[arg(long)]
+    new_when_empty: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -312,7 +334,16 @@ fn run_completions(shell: Shell) -> Result<()> {
     write_completions(shell, &mut lock)
 }
 
-fn run_picker_mode(logs: Option<&LogSink>) -> Result<ExitCode> {
+/// Add tab count and directory to the rows, from Zellij's saved files. A row without them shows
+/// name and age.
+fn add_details(rows: &mut [SessionRow]) {
+    let cache_home = env::var_os("XDG_CACHE_HOME");
+    let home = env::var_os("HOME");
+    let details = load_session_details(cache_home.as_deref(), home.as_deref());
+    attach_details(rows, &details, home.as_deref().and_then(|h| h.to_str()));
+}
+
+fn run_picker_mode(logs: Option<&LogSink>, options: &PickerOptions) -> Result<ExitCode> {
     install_panic_hook();
     let shell = resolve_shell();
     let zellij_bin = find_in_path("zellij", env::var_os("PATH").as_deref());
@@ -333,35 +364,59 @@ fn run_picker_mode(logs: Option<&LogSink>) -> Result<ExitCode> {
     };
 
     buffer_logs(logs);
+    // `None`: nothing was picked because no session exists and `--new-when-empty` was given.
     let choice_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let mut picker = match list_sessions_with(&zellij_path) {
-            Ok(sessions) => Picker::new(sessions, None),
+        let rows = list_sessions_output_with(&zellij_path).map(|l| parse_session_rows(&l));
+        if should_skip_picker_when_empty(options.new_when_empty, rows.as_ref().ok().map(Vec::len)) {
+            return Ok(None);
+        }
+        let mut picker = match rows {
+            Ok(mut rows) => {
+                add_details(&mut rows);
+                Picker::with_rows(rows, None)
+            }
             Err(err) => Picker::new(Vec::new(), Some(err.to_string())),
         };
-        run_tui(&mut picker)
+        let mut delete = |name: &SessionName| delete_session(&zellij_path, name).is_ok();
+        let choice = run_tui_with(&mut picker, &mut delete)?;
+        let state = match &choice {
+            Choice::Attach(name) => picker.session_state(name),
+            Choice::Create(_) | Choice::Shell => None,
+        };
+        Ok::<_, TerminalError>(Some((choice, state)))
     }));
 
     // Ensure terminal is restored before switching tracing back to pass-through stderr.
-    let choice = match choice_result {
-        Ok(Ok(choice)) => {
+    let (choice, state) = match choice_result {
+        Ok(Ok(Some(chosen))) => {
             resume_logs(logs);
-            choice
+            chosen
+        }
+        Ok(Ok(None)) => {
+            resume_logs(logs);
+            tracing::info!("no previous session; starting a new one without the picker");
+            (Choice::Create(None), None)
         }
         Ok(Err(err)) => {
             restore_terminal();
             resume_logs(logs);
             tracing::warn!(error = %err, "picker TUI failed; falling back to shell");
-            Choice::Shell
+            (Choice::Shell, None)
         }
         Err(_) => {
             restore_terminal();
             resume_logs(logs);
             tracing::warn!("picker panicked; falling back to shell");
-            Choice::Shell
+            (Choice::Shell, None)
         }
     };
 
-    let code = run_choice(&choice, &zellij_path, &shell)?;
+    // The helper is for a resurrected session only: never for a running or a new one.
+    let after_resurrect = options
+        .after_resurrect
+        .as_deref()
+        .filter(|_| needs_after_resurrect(&choice, state));
+    let code = run_choice_with(&choice, &zellij_path, &shell, after_resurrect)?;
     let byte = u8::try_from(code).unwrap_or(1);
     Ok(ExitCode::from(byte))
 }
@@ -395,7 +450,7 @@ fn main() -> ExitCode {
         }
         None => {
             let logs = init_logging();
-            let res = run_picker_mode(logs.as_ref());
+            let res = run_picker_mode(logs.as_ref(), &cli.picker);
             resume_logs(logs.as_ref());
             res
         }

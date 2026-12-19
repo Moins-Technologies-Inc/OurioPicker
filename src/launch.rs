@@ -4,7 +4,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -447,36 +447,7 @@ pub fn exec_shell(shell: &Path) -> LaunchError {
 /// # Ok::<(), ouro_terminal_picker::LaunchError>(())
 /// ```
 pub fn run_choice(choice: &Choice, zellij_bin: &Path, shell: &Path) -> Result<i32, LaunchError> {
-    tracing::info!(
-        kind = choice.kind(),
-        session_name_len = choice.session_name_len(),
-        "choice launched"
-    );
-
-    let Some(mut cmd) = zellij_command_with(zellij_bin, choice) else {
-        return Err(exec_shell(shell));
-    };
-
-    let status = match cmd.status() {
-        Ok(status) => status,
-        Err(source) => {
-            tracing::warn!(error = %source, "zellij fallback");
-            eprintln!("Could not start Zellij ({source}); opening your shell.");
-            return Err(exec_shell(shell));
-        }
-    };
-
-    if status.success() {
-        return Ok(0);
-    }
-
-    let code = status
-        .code()
-        .or_else(|| status.signal().map(|sig| 128 + sig))
-        .unwrap_or(1);
-    tracing::warn!(status = code, "zellij fallback");
-    eprintln!("Zellij exited with status {code}; opening your shell.");
-    Err(exec_shell(shell))
+    crate::restore::run_choice_with(choice, zellij_bin, shell, None)
 }
 
 #[cfg(test)]

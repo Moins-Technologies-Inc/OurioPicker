@@ -235,6 +235,24 @@ pub fn list_sessions() -> Result<Vec<Session>, SessionListError> {
 /// # Ok::<(), ouro_terminal_picker::SessionListError>(())
 /// ```
 pub fn list_sessions_with(zellij_bin: &Path) -> Result<Vec<Session>, SessionListError> {
+    list_sessions_output_with(zellij_bin).map(|listing| parse_sessions(&listing))
+}
+
+/// Run `zellij list-sessions --no-formatting` and return its output without escape sequences,
+/// for [`parse_sessions`] or [`parse_session_rows`](crate::parse_session_rows). No session at
+/// all gives an empty text.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::path::Path;
+/// use ouro_terminal_picker::{list_sessions_output_with, parse_session_rows};
+///
+/// let listing = list_sessions_output_with(Path::new("/usr/bin/zellij"))?;
+/// println!("{} sessions", parse_session_rows(&listing).len());
+/// # Ok::<(), ouro_terminal_picker::SessionListError>(())
+/// ```
+pub fn list_sessions_output_with(zellij_bin: &Path) -> Result<String, SessionListError> {
     let _span = tracing::debug_span!("list_sessions").entered();
     let started = Instant::now();
 
@@ -256,7 +274,7 @@ pub fn list_sessions_with(zellij_bin: &Path) -> Result<Vec<Session>, SessionList
         if (no_sessions_in_stderr && clean_stdout.trim().is_empty()) || no_sessions_in_stdout {
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             tracing::debug!(count = 0usize, duration_ms, "sessions listed");
-            return Ok(Vec::new());
+            return Ok(String::new());
         }
 
         let detail_src = if !clean_stderr.trim().is_empty() {
@@ -279,10 +297,10 @@ pub fn list_sessions_with(zellij_bin: &Path) -> Result<Vec<Session>, SessionList
         });
     }
 
-    let sessions = parse_sessions(&clean_stdout);
+    let count = parse_sessions(&clean_stdout).len();
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    tracing::debug!(count = sessions.len(), duration_ms, "sessions listed");
-    Ok(sessions)
+    tracing::debug!(count, duration_ms, "sessions listed");
+    Ok(clean_stdout)
 }
 
 #[cfg(test)]

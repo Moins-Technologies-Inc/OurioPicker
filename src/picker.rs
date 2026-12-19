@@ -1,8 +1,12 @@
-//! Pure state machine and text layout for the in-terminal session picker.
+//! Pure state machine of the in-terminal session picker.
+//!
+//! The entries below the sessions ("older", New session, Plain shell), the delete question and
+//! the row details are in `picker_actions.rs`; the text layout is in `picker_view.rs`.
 
 use crate::launch::Choice;
 use crate::name::SessionName;
-use crate::sessions::{Session, SessionState};
+use crate::rows::RowDetails;
+use crate::sessions::Session;
 
 const MAX_PROMPT_BUFFER: usize = 256;
 
@@ -31,6 +35,8 @@ pub enum Key {
     Char(char),
     /// Ctrl-C anywhere picks plain shell.
     CtrlC,
+    /// The Delete key: ask whether the highlighted exited session is to be deleted.
+    Delete,
 }
 
 /// Active screen mode inside [`Picker`].
@@ -48,6 +54,8 @@ pub enum Mode {
     List,
     /// Typing an optional name for a new Zellij session.
     NamePrompt,
+    /// Asking whether the highlighted exited session is to be deleted.
+    ConfirmDelete,
 }
 
 /// Result of feeding one [`Key`] into [`Picker::handle`].
@@ -65,6 +73,8 @@ pub enum Step {
     Continue,
     /// Exit the picker and execute the selected [`Choice`].
     Done(Choice),
+    /// Delete this exited session, then report the result with [`Picker::finish_delete`].
+    Delete(SessionName),
 }
 
 /// Pure, terminal-independent picker state machine.
@@ -79,12 +89,18 @@ pub enum Step {
 /// ```
 #[derive(Debug)]
 pub struct Picker {
-    sessions: Vec<Session>,
-    list_error: Option<String>,
-    selected: usize,
-    mode: Mode,
-    input: String,
-    validation_error: Option<String>,
+    pub(crate) sessions: Vec<Session>,
+    /// What each row shows besides name and state; same length and order as `sessions`.
+    pub(crate) details: Vec<RowDetails>,
+    pub(crate) list_error: Option<String>,
+    pub(crate) selected: usize,
+    pub(crate) mode: Mode,
+    pub(crate) input: String,
+    pub(crate) validation_error: Option<String>,
+    /// Whether the "older" entry was used, so every session is listed.
+    pub(crate) expanded: bool,
+    /// One line shown in place of the key help until the next key.
+    pub(crate) notice: Option<&'static str>,
 }
 
 impl Picker {
@@ -101,12 +117,15 @@ impl Picker {
     /// ```
     pub fn new(sessions: Vec<Session>, list_error: Option<String>) -> Self {
         Self {
+            details: vec![RowDetails::default(); sessions.len()],
             sessions,
             list_error,
             selected: 0,
             mode: Mode::List,
             input: String::new(),
             validation_error: None,
+            expanded: false,
+            notice: None,
         }
     }
 
@@ -123,7 +142,8 @@ impl Picker {
         self.mode
     }
 
-    /// Currently highlighted row index (`0..sessions.len() + 2`).
+    /// Currently highlighted entry: the shown sessions first, then "older" when sessions are
+    /// hidden, then New session and Plain shell.
     ///
     /// # Examples
     ///
@@ -200,6 +220,7 @@ impl Picker {
     /// assert_eq!(picker.handle(Key::Char('s')), Step::Done(Choice::Shell));
     /// ```
     pub fn handle(&mut self, key: Key) -> Step {
+        self.notice = None;
         if key == Key::CtrlC {
             return Step::Done(Choice::Shell);
         }
@@ -207,15 +228,8 @@ impl Picker {
         match self.mode {
             Mode::List => self.handle_list(key),
             Mode::NamePrompt => self.handle_prompt(key),
+            Mode::ConfirmDelete => self.handle_confirm(key),
         }
-    }
-
-    fn total_items(&self) -> usize {
-        self.sessions.len() + 2
-    }
-
-    fn new_session_index(&self) -> usize {
-        self.sessions.len()
     }
 
     fn handle_list(&mut self, key: Key) -> Step {
@@ -229,27 +243,22 @@ impl Picker {
                 self.selected = (self.selected + 1).min(last);
                 Step::Continue
             }
-            Key::Enter => {
-                if let Some(session) = self.sessions.get(self.selected) {
-                    Step::Done(Choice::Attach(session.name.clone()))
-                } else if self.selected == self.new_session_index() {
-                    self.enter_name_prompt();
-                    Step::Continue
-                } else {
-                    Step::Done(Choice::Shell)
-                }
-            }
+            Key::Enter => self.activate_selected(),
             Key::Char('n') => {
                 self.selected = self.new_session_index();
                 self.enter_name_prompt();
                 Step::Continue
             }
             Key::Char('s') | Key::Esc => Step::Done(Choice::Shell),
+            Key::Delete | Key::Char('d') => {
+                self.request_delete();
+                Step::Continue
+            }
             Key::Backspace | Key::Char(_) | Key::CtrlC => Step::Continue,
         }
     }
 
-    fn enter_name_prompt(&mut self) {
+    pub(crate) fn enter_name_prompt(&mut self) {
         self.mode = Mode::NamePrompt;
         self.input.clear();
         self.validation_error = None;
@@ -286,127 +295,9 @@ impl Picker {
                 }
                 Step::Continue
             }
-            Key::Up | Key::Down | Key::CtrlC => Step::Continue,
+            Key::Up | Key::Down | Key::CtrlC | Key::Delete => Step::Continue,
         }
     }
-
-    /// Render the picker as plain, width-bounded lines suitable for terminals `20x5` and wider.
-    ///
-    /// Uses text-only markers (`> `, `[current]`, `[running]`, `[exited]`) and no colour escapes.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use ouro_terminal_picker::Picker;
-    ///
-    /// let picker = Picker::new(Vec::new(), None);
-    /// let lines = picker.render_lines(40, 10);
-    /// assert!(!lines.is_empty());
-    /// assert!(lines.len() <= 10);
-    /// assert!(lines.iter().all(|l| l.chars().count() <= 40));
-    /// ```
-    pub fn render_lines(&self, width: u16, height: u16) -> Vec<String> {
-        let max_w = usize::from(width.max(1));
-        let max_h = usize::from(height.max(1));
-
-        match self.mode {
-            Mode::List => self.render_list(max_w, max_h),
-            Mode::NamePrompt => self.render_prompt(max_w, max_h),
-        }
-    }
-
-    fn render_list(&self, max_w: usize, max_h: usize) -> Vec<String> {
-        let mut lines = Vec::new();
-        lines.push(truncate("Zellij sessions", max_w));
-
-        if let Some(err) = &self.list_error
-            && max_h >= 4
-        {
-            lines.push(truncate(
-                &format!("Could not list Zellij sessions: {err}"),
-                max_w,
-            ));
-        }
-
-        let footer_budget = usize::from(max_h >= 5);
-        let available_rows = max_h
-            .saturating_sub(lines.len())
-            .saturating_sub(footer_budget)
-            .max(1);
-
-        let all_rows = self.list_rows();
-        let total = all_rows.len();
-        let start = if total <= available_rows {
-            0
-        } else {
-            let half = available_rows / 2;
-            let ideal = self.selected.saturating_sub(half);
-            ideal.min(total.saturating_sub(available_rows))
-        };
-
-        for row in all_rows.into_iter().skip(start).take(available_rows) {
-            lines.push(truncate(&row, max_w));
-        }
-
-        if footer_budget == 1 && lines.len() < max_h {
-            lines.push(truncate("Enter: open | n: new | s/Esc: shell", max_w));
-        }
-
-        lines.truncate(max_h);
-        lines
-    }
-
-    fn list_rows(&self) -> Vec<String> {
-        let mut rows = Vec::with_capacity(self.total_items());
-        for (idx, session) in self.sessions.iter().enumerate() {
-            let marker = if idx == self.selected { "> " } else { "  " };
-            let tag = match session.state {
-                SessionState::Current => "[current]",
-                SessionState::Running => "[running]",
-                SessionState::Exited => "[exited]",
-            };
-            rows.push(format!("{marker}{} {tag}", session.name));
-        }
-
-        let new_idx = self.new_session_index();
-        let new_marker = if self.selected == new_idx { "> " } else { "  " };
-        rows.push(format!("{new_marker}New session (n)"));
-
-        let shell_idx = new_idx + 1;
-        let shell_marker = if self.selected == shell_idx {
-            "> "
-        } else {
-            "  "
-        };
-        rows.push(format!("{shell_marker}Plain shell (s/Esc)"));
-        rows
-    }
-
-    fn render_prompt(&self, max_w: usize, max_h: usize) -> Vec<String> {
-        let mut lines = Vec::new();
-        lines.push(truncate("New session name (blank = auto)", max_w));
-        lines.push(truncate(&format!("> {}_", self.input), max_w));
-        if let Some(err) = &self.validation_error {
-            lines.push(truncate(err, max_w));
-        }
-        if lines.len() < max_h {
-            lines.push(truncate("Enter: create | Esc: back", max_w));
-        }
-        lines.truncate(max_h);
-        lines
-    }
-}
-
-fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    if max_chars <= 1 {
-        return text.chars().take(max_chars).collect();
-    }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
-    out.push('~');
-    out
 }
 
 #[cfg(test)]

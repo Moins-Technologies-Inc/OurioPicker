@@ -40,8 +40,16 @@ Note: setting only `ZELLIJ_SOCKET_DIR` is not enough to isolate exited sessions 
    - contains `(EXITED` -> `SessionState::Exited`
    - contains `(current)` -> `SessionState::Current`
    - otherwise -> `SessionState::Running`
-5. **Ordering:** active sessions (`Running` and `Current`) are placed before `Exited` sessions while preserving Zellij's relative order within each group.
+5. **Ordering:** active sessions (`Running` and `Current`) are placed before `Exited` sessions while preserving Zellij's relative order within each group. The picker's rows (`parse_session_rows`, from 0.2.0) go further for the exited group: newest first, by the age parsed from the line (see "Age and order" below).
 6. **Launch argv:** session names are never passed through a shell:
    - attach / resurrect: `zellij attach <name> options --on-force-close detach`
    - create named: `zellij attach --create <name> options --on-force-close detach`
    - create unnamed: `zellij options --on-force-close detach`
+   - attach never passes `--force-run-commands`: a resurrected session keeps its command panes waiting for Enter.
+
+## Age and order (Zellij 0.46.1, measured 2026-12-19 on disposable sessions)
+
+- Every line carries `[Created <duration> ago]`. The duration is a list of numbers with units, largest first: `10days 7h 11m 4s`, `1m 34s`, `8s` (`year`/`years`, `month`/`months`, `day`/`days`, `h`, `m`, `s`). A running session's line ends with a space after `ago]`.
+- For a running session the duration counts from its creation. For an exited session it counted from the last time its layout was saved (it matched the age of its `session-layout.kdl` in the measurement), so it is the time since the session was last alive, to within one save interval.
+- Zellij prints oldest first (largest duration first) and mixes running and exited sessions; `--reverse` prints newest first. The picker does not rely on that order for exited sessions: it sorts them by the parsed duration, smallest first. A line whose duration cannot be parsed keeps Zellij's text for display and sorts after the parsed ones.
+- The picker shows the age with its largest unit only (`42s`, `11m`, `7h`, `10d`, `3mo`, `2y`).

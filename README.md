@@ -4,9 +4,38 @@ Small in-terminal Zellij session picker that runs as a terminal's shell program 
 
 When a terminal opens, `ouro-terminal-picker` lists existing Zellij sessions (running ones first, exited ones marked as resurrectable), offers creating a new named or unnamed session, or starting a plain shell. It also includes `install`, `uninstall`, `print-config`, and `completions` subcommands to wire Kitty and Rio/Ourio configurations safely and generate shell completions.
 
+## The picker (from 0.2.0)
+
+Each session row shows the name, the state, the age and, when Zellij's saved files give them, the tab count and the directory:
+
+```text
+Zellij sessions
+> notes [running] 7s 1 tab
+  work [exited] 2h 3 tabs ~/code/app
+  scratch [exited] 4d
+  New session (n)
+  Plain shell (s/Esc)
+Enter: open | n: new | d: delete | s/Esc: shell
+```
+
+- Order: running sessions first, then exited sessions, newest first. At most 15 sessions are listed; the entry `Older (N more)` reveals the rest.
+- A row that cannot get its details shows name and age. A narrow terminal drops the directory first, then the tab count, then the age (the picker works from 20 columns by 5 rows).
+- `d` or the Delete key on an exited session asks `Delete this session?`; only `y` runs `zellij delete-session <name>`. A running session cannot be deleted from the picker, and nothing is ever deleted automatically.
+- Attaching to an exited session resurrects it without `--force-run-commands`: every restored command pane waits for Enter, as Zellij does by default.
+
+Options (without a subcommand):
+
+| Option | Effect |
+|---|---|
+| `--after-resurrect <PROGRAM>` | When the chosen session is an exited one, start `<PROGRAM> start-held --session <name>` just before the Zellij client runs: by argument list, with null standard streams, not waited for, failures ignored. Never for a running or a new session. Ourio passes its helper here. |
+| `--new-when-empty` | When Zellij lists no session at all (running or exited), start a new session without showing the picker. If the list cannot be read, the picker is shown with the error. |
+
+Without these options the behaviour is the one of 0.1.
+
 ## Documentation
 
 - [Zellij session list format](docs/wiki/zellij-session-list.md)
+- [Zellij saved session metadata](docs/wiki/session-metadata.md)
 - [Terminal wiring (Kitty and Rio/Ourio)](docs/wiki/terminal-wiring.md)
 - [Shell completions](docs/wiki/shell-completions.md)
 - [Desktop launcher and AUR packaging](docs/wiki/aur-packaging.md)
